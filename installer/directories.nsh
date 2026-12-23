@@ -182,34 +182,41 @@ FunctionEnd
 
 ; 取得桌面外壳进程（Explorer）所属用户的 SID。安装器以管理员身份运行时，HKCU 可能
 ; 属于仅为提权而输入的另一个账户；通过 HKU\<SID> 才能读到正在使用桌面的用户的设置。
+; System 插件调用的返回值必须指定输出变量，否则会被压入 NSIS 栈。
 Function GetDesktopUserSid
   StrCpy $DesktopUserSid ""
   System::Call 'user32::GetShellWindow() p.r0'
   StrCmp $0 0 desktop_sid_done
-  System::Call 'user32::GetWindowThreadProcessId(p r0, *i .r1)'
+  System::Call 'user32::GetWindowThreadProcessId(p r0, *i .r1) i.r4'
   StrCmp $1 0 desktop_sid_done
   System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i r1) p.r2'
   StrCmp $2 0 desktop_sid_done
   System::Call 'kernel32::OpenProcessToken(p r2, i 8, *p .r3) i.r4'
   StrCmp $4 0 desktop_sid_close_process
-  System::Alloc 256
+  ; 512 字节：先放 TOKEN_USER，之后放 SID 字符串的副本（SID 字符串最长 184 个字符）。
+  System::Alloc 512
   Pop $5
   StrCmp $5 0 desktop_sid_close_token
   ; TOKEN_USER：缓冲区开头是 SID 指针。
-  System::Call 'advapi32::GetTokenInformation(p r3, i 1, p r5, i 256, *i .r6) i.r4'
+  System::Call 'advapi32::GetTokenInformation(p r3, i 1, p r5, i 512, *i .r6) i.r4'
   StrCmp $4 0 desktop_sid_free_buffer
   System::Call '*$5(p .r7)'
   System::Call 'advapi32::ConvertSidToStringSidW(p r7, *p .r8) i.r4'
   StrCmp $4 0 desktop_sid_free_buffer
-  System::Call '*$8(&w${NSIS_MAX_STRLEN} .r9)'
+  ; System 插件读取内存块时按声明的大小整块拷贝。ConvertSidToStringSidW 分配的字符串只有
+  ; 几十个字节，按 &w1024 去读会越过它的末尾，偶尔读到未提交的页而崩溃。所以先用
+  ; lstrcpyW（遇到结尾符停止）把字符串复制进自己的缓冲区，再按缓冲区的实际大小读取。
+  System::Call 'kernel32::lstrcpyW(p r5, p r8) p.r4'
+  StrCmp $4 0 desktop_sid_free_buffer
+  System::Call '*$5(&w256 .r9)'
   StrCpy $DesktopUserSid $9
-  System::Call 'kernel32::LocalFree(p r8)'
+  System::Call 'kernel32::LocalFree(p r8) p.r4'
   desktop_sid_free_buffer:
     System::Free $5
   desktop_sid_close_token:
-    System::Call 'kernel32::CloseHandle(p r3)'
+    System::Call 'kernel32::CloseHandle(p r3) i.r4'
   desktop_sid_close_process:
-    System::Call 'kernel32::CloseHandle(p r2)'
+    System::Call 'kernel32::CloseHandle(p r2) i.r4'
   desktop_sid_done:
     ClearErrors
 FunctionEnd
