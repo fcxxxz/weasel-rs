@@ -25,6 +25,33 @@ Rime 配置决定输入法的输入方案与交互，见 [Rime定制指南](http
 
 小狼毫 RS **不兼容** 小狼毫 (C/C++版) 的配置文件 (weasel.yaml/weasel.custom.yaml) 。
 
+## 安装目录与数据目录
+
+安装向导中有两个目录可以选择：
+
+- **安装目录**：程序文件的位置，默认 `C:\Program Files\Weasel-RS`。全新安装时可以改为其他位置，
+  升级时沿用上次的目录。Program Files 与 Windows 目录受系统保护；选择其他位置时，该目录必须是
+  空目录，安装器会把它设为仅管理员可写（SYSTEM 与管理员完全控制，普通用户只读），但保护强度
+  仍不及系统保护目录。
+- **数据目录**：Rime 用户词典与配置的位置，默认 `%APPDATA%\Weasel-RS\Rime`，按 Windows 用户分别
+  设置，登记在 `HKCU\Software\Weasel-RS\UserDataDir`。卸载时保留其中的数据；更换目录不会迁移
+  已有数据。
+
+候选框在开始菜单等系统界面中的显示（UIAccess）只对安装在系统保护目录内的程序生效；
+安装到其他位置时，安装器自动跳过这一步，不向根证书库添加证书。
+
+无人值守安装（`/S`）用 `/D=` 和 `/DATA=` 指定两个目录，用 `/UIACCESS` 启用上述证书信任：
+
+```text
+Weasel-RS-0.1.10-x64-setup.exe /S /D=D:\Apps\Weasel-RS /DATA=D:\Rime /UIACCESS
+```
+
+`/D=` 必须是最后一个参数，不加引号，即使路径中有空格。
+
+本分支的构建不内置自动更新：上游的更新包不认识自定义的安装目录和数据目录。
+需要更新功能时，在运行 `scripts\build-release.ps1` 前设置 `WINSPARKLE_APPCAST_URL`
+与 `WINSPARKLE_PUBLIC_KEY`；`-DisableUpdater` 可以强制关闭。
+
 ## 自定义皮肤
 
 小狼毫通过 wasm 提供自定义皮肤接口，但目前并不保证接口稳定。
