@@ -45,10 +45,11 @@ fn set_user_data_directory(path: &std::path::Path) -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-/// 执行安装后部署，并在当前用户 Run 项尚未设置时登记 broker 自启动。
+/// 执行安装后部署，并登记当前用户的 broker 自启动项。
 ///
 /// `user_data` 是安装器为当前用户选定的 Rime 用户数据目录；给出时先登记再部署。
-/// 部署失败会中止并返回错误。若已有同名注册表值则保留原值，不覆盖用户配置；
+/// 部署失败会中止并返回错误。已有的同名注册表值若仍指向当前安装目录则保留，
+/// 不覆盖用户追加的参数；指向别处的值是旧版本卸载后的残留，会被替换。
 /// 注册表访问或写入失败同样会返回错误。
 pub(crate) fn post_install(
     user_data: Option<&std::path::Path>,
@@ -67,8 +68,12 @@ pub(crate) fn post_install(
 
     let run = CURRENT_USER.create(RUN_KEY)?;
     let expected = startup_command(&directory);
-    // 如果自启动项已经存在就保留，避免覆盖用户手动修改的启动命令
-    if run.get_string(RUN_VALUE).is_err() {
+    let broker = directory.join("weasel-broker.exe").display().to_string();
+    // 安装目录可以变化，而旧版本的卸载并不清理自启动项：只保留仍指向本目录的命令。
+    if !run
+        .get_string(RUN_VALUE)
+        .is_ok_and(|command| command.contains(&broker))
+    {
         run.set_string(RUN_VALUE, expected)?;
     }
     Ok(())
@@ -81,13 +86,16 @@ pub(crate) fn post_install(
 pub(crate) fn post_uninstall() -> Result<(), Box<dyn std::error::Error>> {
     let directory = executable_directory()?;
     let expected = startup_command(&directory);
-    if let Ok(run) = CURRENT_USER.open(RUN_KEY) {
+    // 删除值需要写权限，而 open() 只申请读权限；也不用 create()，免得卸载反而建出空键。
+    if let Ok(run) = CURRENT_USER.options().read().write().open(RUN_KEY) {
         if run.get_string(RUN_VALUE).ok().as_deref() == Some(expected.as_str()) {
             run.remove_value(RUN_VALUE)?;
         }
     }
-    if let Ok(data) = CURRENT_USER.open(DATA_KEY) {
-        let _ = data.remove_value(DATA_VALUE);
+    if let Ok(data) = CURRENT_USER.options().read().write().open(DATA_KEY) {
+        if data.get_string(DATA_VALUE).is_ok() {
+            data.remove_value(DATA_VALUE)?;
+        }
     }
     Ok(())
 }
