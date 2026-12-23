@@ -5,6 +5,8 @@ param(
     [switch]$Dev,
     # Skip the native WASM backend and guest modules; retain existing artifacts.
     [switch]$SkipThemeWasm,
+    # Never embed an update source, even if WINSPARKLE_* is set in the environment.
+    [switch]$DisableUpdater,
     [ValidateSet('x64', 'arm64')]
     [string]$Architecture = 'x64'
 )
@@ -44,11 +46,14 @@ $previousTipEntry = [Environment]::GetEnvironmentVariable('WEASEL_TIP_ENTRY_DLL'
 
 Push-Location -LiteralPath $projectRoot
 try {
-    if ([string]::IsNullOrWhiteSpace($previousAppcastUrl)) {
-        $env:WINSPARKLE_APPCAST_URL = 'https://rimers.sigsegv.top/appcast.xml'
+    # 此分支的安装包支持自定义安装目录和数据目录，上游的更新包并不认识它们，
+    # 因此不内置上游的更新源：只有显式给出两个环境变量时才启用自动更新。
+    if ($DisableUpdater) {
+        Remove-Item Env:\WINSPARKLE_APPCAST_URL, Env:\WINSPARKLE_PUBLIC_KEY -ErrorAction SilentlyContinue
+        Write-Host 'Updater disabled: no appcast URL or public key will be embedded.'
     }
-    if ([string]::IsNullOrWhiteSpace($previousPublicKey)) {
-        $env:WINSPARKLE_PUBLIC_KEY = 'GAmmGQQoLRtAPyTj3s2gtK9NfVnlcqPHaGJbDF3Zc9E='
+    elseif ([string]::IsNullOrWhiteSpace($previousAppcastUrl) -or [string]::IsNullOrWhiteSpace($previousPublicKey)) {
+        Write-Host 'Updater disabled: set WINSPARKLE_APPCAST_URL and WINSPARKLE_PUBLIC_KEY to embed an update source.'
     }
     $env:WEASEL_RENDERER_UIACCESS = '0'
     if ($Dev) {
