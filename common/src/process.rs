@@ -7,7 +7,7 @@ use std::{
 
 use crate::bindings::{
     CloseHandle, CreateMutexW, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE,
-    SW_SHOWNORMAL, ShellExecuteW,
+    HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW, SW_SHOWNORMAL, ShellExecuteW,
 };
 use crate::windows_security::{LocalSecurityDescriptor, RuntimeIdentity};
 use windows_strings::{HSTRING, PCWSTR, w};
@@ -54,10 +54,70 @@ pub fn executable_directory() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("executable has no parent directory"))
 }
 
+/// `REG_SZ` 值的最大长度（含结尾 NUL，按 UTF-16 计）。
+const REG_SZ_MAX_CHARS: usize = 32767;
+
+/// 判断 `path` 是否位于 `directory` 之内（含相等）。Windows 路径不区分大小写。
+fn is_within(path: &Path, directory: &Path) -> bool {
+    let Some(path) = path.to_str() else {
+        return false;
+    };
+    let Some(directory) = directory.to_str() else {
+        return false;
+    };
+    let normalize = |value: &str| {
+        value
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    let path = normalize(path);
+    let directory = normalize(directory);
+    path == directory || path.starts_with(&format!("{directory}\\"))
+}
+
+/// 读取当前用户登记的 Rime 用户数据目录。
+///
+/// 安装器把用户选定的目录写入 `HKCU\Software\Weasel-RS\UserDataDir`。未登记、读取失败，
+/// 或登记的不是绝对路径时返回 `None`，由调用方使用默认目录。
+fn configured_user_data() -> Option<PathBuf> {
+    let mut buffer = vec![0u16; REG_SZ_MAX_CHARS];
+    let mut bytes = (buffer.len() * 2) as u32;
+    // SAFETY: 输出缓冲区在调用期间有效，其长度以字节计并与缓冲区一致。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Weasel-RS"),
+            w!("UserDataDir"),
+            RRF_RT_REG_SZ as u32,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if status.0 != 0 {
+        return None;
+    }
+    user_data_from_reg_sz(&buffer, bytes as usize)
+}
+
+/// 从 `RegGetValueW` 填充的 `REG_SZ` 缓冲区解析数据目录。
+///
+/// `bytes` 是调用返回的数据长度；它把结尾的 NUL 也算在内，所以这里要去掉，
+/// 否则路径里会混入 NUL 而无法交给任何 Win32 接口。不是绝对路径时返回 `None`。
+fn user_data_from_reg_sz(buffer: &[u16], bytes: usize) -> Option<PathBuf> {
+    let length = (bytes / 2).min(buffer.len());
+    let value = String::from_utf16_lossy(&buffer[..length]);
+    let value = value.trim_end_matches('\0').trim();
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
 /// 当前进程使用的程序、用户数据和日志目录。
 ///
-/// 用户数据位于漫游配置目录，日志位于本地应用数据目录。此结构只保存路径，
-/// 不代表目录已经存在；需要目录时应调用 [`RuntimePaths::ensure`]。
+/// 用户数据默认位于漫游配置目录；当前用户通过安装器另行选定目录后，以登记的目录为准。
+/// 日志始终位于本地应用数据目录。此结构只保存路径，不代表目录已经存在；
+/// 需要目录时应调用 [`RuntimePaths::ensure`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimePaths {
     /// 当前组件可执行文件所在目录。
@@ -69,10 +129,10 @@ pub struct RuntimePaths {
 }
 
 impl RuntimePaths {
-    /// 根据当前可执行文件位置和进程环境解析运行时目录。
+    /// 根据当前可执行文件位置、进程环境和当前用户的登记解析运行时目录。
     ///
-    /// 本方法只计算目录，不创建目录，并要求 `APPDATA` 和 `LOCALAPPDATA`
-    /// 环境变量提供绝对路径。
+    /// 本方法只计算目录，不创建目录。未登记数据目录时要求 `APPDATA` 环境变量提供
+    /// 绝对路径；`LOCALAPPDATA` 必须始终提供绝对路径。
     ///
     /// # Errors
     ///
@@ -82,20 +142,30 @@ impl RuntimePaths {
             executable_directory()?,
             std::env::var_os("APPDATA").map(PathBuf::from),
             std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            configured_user_data(),
         )
     }
 
     /// 根据明确提供的输入纯计算目录布局。
+    ///
+    /// `user_data_override` 是当前用户登记的数据目录。安装目录只允许管理员写入，
+    /// 因此落在其中的登记会被忽略，改用默认目录。
     fn select(
         executable_directory: PathBuf,
         appdata: Option<PathBuf>,
         local_appdata: Option<PathBuf>,
+        user_data_override: Option<PathBuf>,
     ) -> io::Result<Self> {
-        let user_data = appdata
-            .filter(|path| path.is_absolute())
-            .ok_or_else(|| io::Error::other("APPDATA must be set to an absolute directory"))?
-            .join("Weasel-RS")
-            .join("Rime");
+        let user_data = user_data_override
+            .filter(|path| path.is_absolute() && !is_within(path, &executable_directory));
+        let user_data = match user_data {
+            Some(path) => path,
+            None => appdata
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| io::Error::other("APPDATA must be set to an absolute directory"))?
+                .join("Weasel-RS")
+                .join("Rime"),
+        };
         let logs = local_appdata
             .filter(|path| path.is_absolute())
             .ok_or_else(|| io::Error::other("LOCALAPPDATA must be set to an absolute directory"))?
@@ -228,12 +298,15 @@ mod path_tests {
             base.clone(),
             Some(base.join("roaming")),
             Some(base.join("local")),
+            None,
         )
         .unwrap();
         assert_eq!(installed.user_data, base.join("roaming/Weasel-RS/Rime"));
         assert_eq!(installed.logs, base.join("local/Weasel-RS/Logs"));
-        assert!(RuntimePaths::select(base.clone(), Some(base.clone()), None).is_err());
-        assert!(RuntimePaths::select(base.clone(), Some(base), Some("relative".into())).is_err());
+        assert!(RuntimePaths::select(base.clone(), Some(base.clone()), None, None).is_err());
+        assert!(
+            RuntimePaths::select(base.clone(), Some(base), Some("relative".into()), None).is_err()
+        );
     }
 
     #[test]
@@ -245,6 +318,7 @@ mod path_tests {
                 PathBuf::from(r"C:\Program Files\Weasel-RS"),
                 Some(roaming.clone()),
                 Some(local),
+                None,
             )
             .unwrap()
             .user_data,
@@ -256,7 +330,63 @@ mod path_tests {
     fn user_data_does_not_fall_back_to_install_directory() {
         let directory = PathBuf::from(r"C:\Program Files\Weasel-RS");
         let local = Some(PathBuf::from(r"C:\Users\测试\AppData\Local"));
-        assert!(RuntimePaths::select(directory.clone(), None, local.clone()).is_err());
-        assert!(RuntimePaths::select(directory, Some("relative".into()), local).is_err());
+        assert!(RuntimePaths::select(directory.clone(), None, local.clone(), None).is_err());
+        assert!(RuntimePaths::select(directory, Some("relative".into()), local, None).is_err());
+    }
+
+    #[test]
+    fn configured_user_data_replaces_roaming_directory() {
+        let local = PathBuf::from(r"C:\Users\测试\AppData\Local");
+        let configured = PathBuf::from(r"D:\rime\Rime");
+        let paths = RuntimePaths::select(
+            PathBuf::from(r"C:\Program Files\Weasel-RS"),
+            None,
+            Some(local.clone()),
+            Some(configured.clone()),
+        )
+        .unwrap();
+        assert_eq!(paths.user_data, configured);
+        assert_eq!(paths.logs, local.join("Weasel-RS").join("Logs"));
+    }
+
+    #[test]
+    fn configured_user_data_inside_install_directory_is_ignored() {
+        let directory = PathBuf::from(r"C:\Program Files\Weasel-RS");
+        let roaming = PathBuf::from(r"C:\Users\测试\AppData\Roaming");
+        let local = PathBuf::from(r"C:\Users\测试\AppData\Local");
+        for configured in [
+            r"C:\Program Files\Weasel-RS\Rime",
+            r"c:\program files\weasel-rs",
+            r"C:/Program Files/Weasel-RS/Rime",
+            "relative",
+        ] {
+            let paths = RuntimePaths::select(
+                directory.clone(),
+                Some(roaming.clone()),
+                Some(local.clone()),
+                Some(configured.into()),
+            )
+            .unwrap();
+            assert_eq!(paths.user_data, roaming.join("Weasel-RS").join("Rime"));
+        }
+        // 被忽略的登记不能让数据目录退回安装目录。
+        let inside = Some(PathBuf::from(r"C:\Program Files\Weasel-RS\Rime"));
+        assert!(RuntimePaths::select(directory, None, None, inside).is_err());
+    }
+
+    #[test]
+    fn registry_value_never_keeps_its_terminator() {
+        let value: Vec<u16> = r"D:\rime\Rime".encode_utf16().collect();
+        let expected = Some(PathBuf::from(r"D:\rime\Rime"));
+        assert_eq!(user_data_from_reg_sz(&value, value.len() * 2), expected);
+        // RegGetValueW 的返回长度包含结尾的 NUL；混入路径的 NUL 会让所有 Win32 调用失败。
+        let terminated = value.iter().copied().chain(Some(0)).collect::<Vec<_>>();
+        assert_eq!(
+            user_data_from_reg_sz(&terminated, terminated.len() * 2),
+            expected
+        );
+        let relative: Vec<u16> = "relative".encode_utf16().collect();
+        assert_eq!(user_data_from_reg_sz(&relative, relative.len() * 2), None);
+        assert_eq!(user_data_from_reg_sz(&[], 0), None);
     }
 }

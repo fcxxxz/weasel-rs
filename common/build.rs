@@ -84,6 +84,9 @@ fn main() {
             "Windows.Win32.SACL_SECURITY_INFORMATION",
             "Windows.Win32.LABEL_SECURITY_INFORMATION",
             "Windows.Win32.SE_KERNEL_OBJECT",
+            "Windows.Win32.RegGetValueW",
+            "Windows.Win32.HKEY_CURRENT_USER",
+            "Windows.Win32.RRF_RT_REG_SZ",
         ])
         .flat()
         .write();

@@ -56,10 +56,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 安装后部署
     if command.as_deref() == Some(std::ffi::OsStr::new("--post-install")) {
-        if args.next().is_some() {
+        let mut user_data = None;
+        let mut argument = args.next();
+        if argument.as_deref() == Some(std::ffi::OsStr::new("--user-data-dir")) {
+            let path = args.next().ok_or("missing user data directory")?;
+            user_data = Some(std::path::PathBuf::from(path));
+            argument = args.next();
+        }
+        if argument.is_some() {
             return Err("unexpected post-install arguments".into());
         }
-        return installer::post_install();
+        return installer::post_install(user_data.as_deref());
     }
 
     // 卸载后清理

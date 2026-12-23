@@ -9,6 +9,10 @@ use windows_registry::CURRENT_USER;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// broker 自启动命令使用的注册表值名称。
 const RUN_VALUE: &str = "小狼毫RS算法服务";
+/// 登记当前用户 Rime 用户数据目录的注册表键（`HKCU` 之下）。
+const DATA_KEY: &str = r"Software\Weasel-RS";
+/// 登记数据目录的注册表值名称。
+const DATA_VALUE: &str = "UserDataDir";
 
 /// 获取当前 broker 可执行文件所在目录。
 ///
@@ -25,12 +29,34 @@ fn startup_command(directory: &std::path::Path) -> String {
     format!("\"{}\"", directory.join("weasel-broker.exe").display())
 }
 
+/// 登记当前用户的 Rime 用户数据目录，各组件启动时都会读取这一登记。
+///
+/// 目录必须是绝对路径；注册表访问或写入失败时返回错误。
+fn set_user_data_directory(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    if !path.is_absolute() {
+        return Err("user data directory must be an absolute path".into());
+    }
+    let value = path
+        .to_str()
+        .ok_or("user data directory is not valid Unicode")?;
+    CURRENT_USER
+        .create(DATA_KEY)?
+        .set_string(DATA_VALUE, value)?;
+    Ok(())
+}
+
 /// 执行安装后部署，并在当前用户 Run 项尚未设置时登记 broker 自启动。
 ///
+/// `user_data` 是安装器为当前用户选定的 Rime 用户数据目录；给出时先登记再部署。
 /// 部署失败会中止并返回错误。若已有同名注册表值则保留原值，不覆盖用户配置；
 /// 注册表访问或写入失败同样会返回错误。
-pub(crate) fn post_install() -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn post_install(
+    user_data: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let directory = executable_directory()?;
+    if let Some(path) = user_data {
+        set_user_data_directory(path)?;
+    }
     let status = Command::new(directory.join("weasel-server.exe"))
         .args(["--deploy", "--silent"])
         .current_dir(&directory)
@@ -48,17 +74,20 @@ pub(crate) fn post_install() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// 移除指向当前安装目录的自启动项。
+/// 移除指向当前安装目录的自启动项和数据目录登记。
 ///
 /// 注册表键不存在时视为已清理；若同名值已被用户改成其他命令则保留该值。
+/// 只清除登记，用户数据本身留在原处。
 pub(crate) fn post_uninstall() -> Result<(), Box<dyn std::error::Error>> {
     let directory = executable_directory()?;
-    let Ok(run) = CURRENT_USER.open(RUN_KEY) else {
-        return Ok(());
-    };
     let expected = startup_command(&directory);
-    if run.get_string(RUN_VALUE).ok().as_deref() == Some(expected.as_str()) {
-        run.remove_value(RUN_VALUE)?;
+    if let Ok(run) = CURRENT_USER.open(RUN_KEY) {
+        if run.get_string(RUN_VALUE).ok().as_deref() == Some(expected.as_str()) {
+            run.remove_value(RUN_VALUE)?;
+        }
+    }
+    if let Ok(data) = CURRENT_USER.open(DATA_KEY) {
+        let _ = data.remove_value(DATA_VALUE);
     }
     Ok(())
 }
