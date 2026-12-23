@@ -47,6 +47,7 @@ FunctionEnd
 Function CleanupOldDllBackups
   !insertmacro CleanupDllBackups "$INSTDIR" "weasel_tip.dll"
   !insertmacro CleanupDllBackups "$INSTDIR" "rime.dll"
+  !insertmacro CleanupDllBackups "$INSTDIR" "WinSparkle.dll"
   !insertmacro CleanupDllBackups "$INSTDIR\x64" "weasel_tip.dll"
   !insertmacro CleanupDllBackups "$INSTDIR\x64" "rime.dll"
   !insertmacro CleanupDllBackups "$INSTDIR\arm64" "weasel_tip.dll"
@@ -58,4 +59,34 @@ Function CleanupOldDllBackups
   !insertmacro CleanupDllBackups "$INSTDIR\themes" "weasel_theme_abc.dll"
   !insertmacro CleanupDllBackups "$INSTDIR\themes" "weasel_theme_void.dll"
   !insertmacro CleanupDllBackups "$INSTDIR\themes" "weasel_theme_wasm.dll"
+FunctionEnd
+
+; 升级留下的 DLL 备份不在文件清单里；卸载时也要删除，否则安装目录无法移除。
+; 输入 $R9 = 目录。只匹配 RetireDll 生成的 <dll>.old.ns<4 hex>.tmp 文件名。
+Function un.RemoveRetiredDllBackupsIn
+  FindFirst $R8 $R7 "$R9\*.old.ns*.tmp"
+  StrCmp $R7 "" retired_backups_close
+  retired_backups_next:
+    Delete /REBOOTOK "$R9\$R7"
+    FindNext $R8 $R7
+    StrCmp $R7 "" 0 retired_backups_next
+  retired_backups_close:
+    FindClose $R8
+  ClearErrors
+FunctionEnd
+
+; 这些目录都通过了 un.onInit 的 AssertSafeUninstallDirectory 检查。
+Function un.RemoveRetiredDllBackups
+  Push $R9
+  StrCpy $R9 "$INSTDIR"
+  Call un.RemoveRetiredDllBackupsIn
+  StrCpy $R9 "$INSTDIR\x86"
+  Call un.RemoveRetiredDllBackupsIn
+  StrCpy $R9 "$INSTDIR\x64"
+  Call un.RemoveRetiredDllBackupsIn
+  StrCpy $R9 "$INSTDIR\arm64"
+  Call un.RemoveRetiredDllBackupsIn
+  StrCpy $R9 "$INSTDIR\themes"
+  Call un.RemoveRetiredDllBackupsIn
+  Pop $R9
 FunctionEnd

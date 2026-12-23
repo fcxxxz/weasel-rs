@@ -373,6 +373,9 @@ FunctionEnd
   Delete /REBOOTOK "$INSTDIR\weasel-server.exe"
   Delete /REBOOTOK "$INSTDIR\weasel-renderer.exe"
   Delete /REBOOTOK "$INSTDIR\weasel-settings.exe"
+  Delete /REBOOTOK "$INSTDIR\WinSparkle.dll"
+  Delete /REBOOTOK "$INSTDIR\WinSparkle-LICENSE.txt"
+  Delete /REBOOTOK "$INSTDIR\WinSparkle-Expat-LICENSE.txt"
   Delete /REBOOTOK "$INSTDIR\x64\rime.dll"
   Delete /REBOOTOK "$INSTDIR\rime.dll"
   Delete /REBOOTOK "$INSTDIR\x64\weasel_tip.dll"
@@ -846,6 +849,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\小狼毫RS\卸载.lnk"
   RMDir "$SMPROGRAMS\小狼毫RS"
   !insertmacro RemoveProgramFiles
+  Call un.RemoveRetiredDllBackups
   DeleteRegKey HKLM "${UNINSTALL_KEY}"
   DeleteRegKey HKLM "${PRODUCT_KEY}"
   Goto uninstall_done
