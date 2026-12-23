@@ -1,9 +1,11 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Sign', 'Cleanup')][string]$Mode,
-    [Parameter(Mandatory)][string]$CertificatePath,
-    [string]$RendererPath
+    [Parameter(Mandatory)][ValidateSet('Sign', 'Cleanup', 'CleanupOrphans')][string]$Mode,
+    [string]$CertificatePath,
+    [string]$RendererPath,
+    # CleanupOrphans keeps the certificate stored in this public receipt trusted.
+    [string]$KeepCertificatePath
 )
 
 Set-StrictMode -Version Latest
@@ -31,13 +33,46 @@ function Remove-LocalTrust {
     } finally { $cert.Dispose() }
 }
 
+# Removes every trusted certificate this installer ever issued for UIAccess, except the one
+# named by $KeepPath. Each installation issues a new certificate, so older ones are no longer
+# needed; versions that kept no receipt would otherwise leave them in the root store.
+function Remove-OrphanedTrust {
+    param([string]$KeepPath)
+    $keep = $null
+    try {
+        if ($KeepPath -and (Test-Path -LiteralPath $KeepPath -PathType Leaf)) {
+            $keep = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($KeepPath)
+        }
+        foreach ($store in @('My', 'Root')) {
+            $certificates = @(Get-ChildItem "Cert:\LocalMachine\$store" | Where-Object {
+                $_.Subject -match '^CN=Weasel-RS Local UIAccess [0-9a-f-]{36}$' -and $_.Subject -eq $_.Issuer
+            })
+            foreach ($certificate in $certificates) {
+                if ($null -ne $keep -and $certificate.Thumbprint -eq $keep.Thumbprint) { continue }
+                $path = "Cert:\LocalMachine\$store\$($certificate.Thumbprint)"
+                if ($store -eq 'My') { Remove-Item -Path $path -DeleteKey -Force }
+                else { Remove-Item -Path $path -Force }
+                Write-Output "Removed trusted UIAccess certificate $($certificate.Thumbprint) from $store."
+            }
+        }
+    } finally {
+        if ($null -ne $keep) { $keep.Dispose() }
+    }
+}
+
 try {
     if ($Mode -eq 'Cleanup') {
+        if (-not $CertificatePath) { throw 'Missing certificate receipt.' }
         Remove-LocalTrust $CertificatePath
         exit 0
     }
-    if (-not $RendererPath -or -not (Test-Path -LiteralPath $RendererPath -PathType Leaf)) {
-        throw 'Missing staged renderer.'
+    if ($Mode -eq 'CleanupOrphans') {
+        Remove-OrphanedTrust $KeepCertificatePath
+        exit 0
+    }
+    if (-not $CertificatePath -or -not $RendererPath -or
+        -not (Test-Path -LiteralPath $RendererPath -PathType Leaf)) {
+        throw 'Missing staged renderer or certificate receipt path.'
     }
     if (Test-Path -LiteralPath $CertificatePath) { throw 'Certificate receipt already exists.' }
     try {

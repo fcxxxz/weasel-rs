@@ -76,7 +76,7 @@ Function BeginInstallLog
     MessageBox MB_OK|MB_ICONSTOP "无法创建安装日志，安装已停止。" /SD IDOK
     Abort
   ${EndIf}
-  !insertmacro InstallLog "Weasel-RS ${PRODUCT_VERSION}; previous=$InstalledVersion; directory=$INSTDIR"
+  !insertmacro InstallLog "Weasel-RS ${PRODUCT_VERSION}; previous=$InstalledVersion; directory=$INSTDIR; data=$UserDataDir"
   !insertmacro InstallLog "安装日志：$InstallLog"
 FunctionEnd
 

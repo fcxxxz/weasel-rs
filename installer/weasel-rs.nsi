@@ -69,6 +69,13 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "Weasel-RS contributors"
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_LICENSEPAGE_CHECKBOX
 !insertmacro MUI_PAGE_LICENSE "${PROJECT_ROOT}\LICENSE"
+; 升级沿用登记的安装目录，目录页被跳过；全新安装可以自选位置。
+!define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPre
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryLeave
+!define MUI_DIRECTORYPAGE_TEXT_TOP "选择小狼毫RS 程序文件的安装位置。$\r$\n$\r$\n推荐保持默认的 Program Files：只有系统保护目录中的程序才能在开始菜单等系统界面里显示候选框。安装到其他位置时，该目录必须是空目录，安装器会把它的写权限收归管理员。"
+!define MUI_DIRECTORYPAGE_TEXT_DESTINATION "安装目录(&I)"
+!insertmacro MUI_PAGE_DIRECTORY
+Page custom DataDirectoryCreate DataDirectoryLeave
 !ifndef DEV_INSTALLER
   !insertmacro MUI_PAGE_COMPONENTS
 !endif
@@ -84,7 +91,6 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "Weasel-RS contributors"
 
 Var InstallerMutex
 Var IsUpgrade
-Var ForceStopUnregisteredInstall
 Var InstalledVersion
 Var OldDll
 Var BackupDll
@@ -93,11 +99,21 @@ Var RetireResult
 Var TransactionCommitted
 Var PreviousTip32
 Var PreviousTip64
+; directories.nsh 的共享状态在 records.nsh 的日志函数之前声明。
+Var UserDataDir
+Var InstalledDir
+Var DesktopUserSid
+Var DesktopAppData
+Var DataDialog
+Var DataDirEdit
+Var DataDirBrowse
+Var DirectoryProblem
 
 !include "${PROJECT_ROOT}\installer\records.nsh"
 !include "${PROJECT_ROOT}\installer\cleanup-backups.nsh"
 !include "${PROJECT_ROOT}\installer\vcredist.nsh"
 !include "${PROJECT_ROOT}\installer\processes.nsh"
+!include "${PROJECT_ROOT}\installer\directories.nsh"
 !include "${PROJECT_ROOT}\installer\launch-broker.nsh"
 !include "${PROJECT_ROOT}\installer\uiaccess.nsh"
 !include "${PAYLOAD_INCLUDE}"
@@ -158,18 +174,21 @@ Function .onInit
   StrCpy $PreviousTip32 ""
   StrCpy $PreviousTip64 ""
   StrCpy $IsUpgrade 0
-  StrCpy $ForceStopUnregisteredInstall 0
-  StrCpy $INSTDIR "$PROGRAMFILES64\Weasel-RS"
+  StrCpy $InstalledDir ""
   ; makensis emits an x86 installer, while product metadata is intentionally
   ; machine-wide in the 64-bit registry view.
   SetRegView 64
   ReadRegStr $0 HKLM "${PRODUCT_KEY}" "InstallDir"
   ${If} $0 != ""
-    ${If} $0 != $INSTDIR
-      MessageBox MB_OK|MB_ICONSTOP "已有版本位于其他目录，请先卸载该版本。" /SD IDOK
+    ; 升级必须沿用登记的安装目录：旧文件和卸载记录都在那里。/D= 只对全新安装有效。
+    StrCpy $InstalledDir $0
+    ${If} $INSTDIR != "$PROGRAMFILES64\Weasel-RS"
+    ${AndIf} $INSTDIR != $InstalledDir
+      MessageBox MB_OK|MB_ICONSTOP "已有版本安装在 $InstalledDir。请沿用该目录，或先卸载已安装的版本。" /SD IDOK
       SetErrorLevel 1
       Quit
     ${EndIf}
+    StrCpy $INSTDIR $InstalledDir
     StrCpy $IsUpgrade 1
     ReadRegStr $InstalledVersion HKLM "${UNINSTALL_KEY}" "DisplayVersion"
     ${If} $InstalledVersion != ""
@@ -190,6 +209,12 @@ Function .onInit
       version_ready:
     ${EndIf}
   ${EndIf}
+  Call ResolveUserDataDir
+  ; 无人值守安装没有向导页替用户校验目录。
+  IfSilent silent_directories gui_directories
+  silent_directories:
+    Call ValidateSilentDirectories
+  gui_directories:
   ; Remember both views before registration so a failed replacement can restore
   ; the previously active TIP. A non-owned registration requires explicit user
   ; approval but is no longer an unconditional installation blocker.
@@ -220,12 +245,6 @@ Function .onInit
     SetErrorLevel 1
     Quit
   registration_checked:
-  ; Without an installation record, an occupied directory needs explicit
-  ; consent before any existing files can be replaced.
-  StrCmp $IsUpgrade 1 fresh_directory
-  IfFileExists "$INSTDIR\*.*" 0 fresh_directory
-    StrCpy $ForceStopUnregisteredInstall 1
-  fresh_directory:
 FunctionEnd
 
 ; Called only during the installation phase, never while browsing its pages.
@@ -235,7 +254,6 @@ Function StopApplicationProcesses
   Call ScanApplicationProcesses
   StrCmp $ScanResult 0 processes_stopped
   StrCmp $ScanResult 10 0 process_error
-  StrCmp $ForceStopUnregisteredInstall 1 force_stop
   ; Use the bundled new broker, because an old installed broker may not know
   ; --shutdown. This command does not start a tray or managed children.
   InitPluginsDir
@@ -381,6 +399,7 @@ FunctionEnd
   Delete /REBOOTOK "$INSTDIR\THIRD-PARTY-LICENSES.txt"
   Delete /REBOOTOK "$INSTDIR\THIRD-PARTY-GPL-3.0.txt"
   Delete /REBOOTOK "$INSTDIR\SETTINGS-LICENSE.txt"
+  Delete /REBOOTOK "$INSTDIR\weasel-uiaccess.cer"
   Delete /REBOOTOK "$INSTDIR\Uninstall.exe"
   Delete /REBOOTOK "$INSTDIR\installer-runtime.ps1"
   Delete "$INSTDIR\files.lst"
@@ -409,6 +428,20 @@ Section "Weasel-RS" SEC_MAIN
   !insertmacro ManagedFile "${SERVER_RELEASE}\weasel-server.exe" "weasel-server.exe"
   !insertmacro ManagedFile "${NATIVE_RELEASE}\weasel-renderer.exe" "weasel-renderer.exe"
   Call PrepareUiAccessRenderer
+  ${If} $UseUiAccess == 1
+    ; 保存公钥证书副本：卸载时据此移除本机的信任。
+    ClearErrors
+    CopyFiles /SILENT "$PLUGINSDIR\new-uiaccess.cer" "$StageRoot\weasel-uiaccess.cer"
+    IfErrors uiaccess_receipt_failed
+    FileWriteUTF16LE $ManifestHandle "weasel-uiaccess.cer$\r$\n"
+    IfErrors uiaccess_receipt_failed
+    Goto uiaccess_receipt_done
+    uiaccess_receipt_failed:
+      MessageBox MB_OK|MB_ICONSTOP "无法保存 UIAccess 证书副本，请检查磁盘空间和文件权限。" /SD IDOK
+      SetErrorLevel 1
+      Abort
+    uiaccess_receipt_done:
+  ${EndIf}
   !insertmacro ManagedFile "${PROJECT_ROOT}\server\src\styles-LICENSE.txt" "styles-LICENSE.txt"
   !insertmacro ManagedFile "${PROJECT_ROOT}\LICENSE" "LICENSE"
   !insertmacro ManagedFile "${PROJECT_ROOT}\weasel.json" "weasel.json"
@@ -592,6 +625,7 @@ Section "-注册与安装信息" SEC_REGISTER
   Call InstallRuntime_arm64
 !endif
   Call StopApplicationProcesses
+  Call RemovePreviousUiAccessTrust
   Call RemoveOldPayload
   Delete "$INSTDIR\files.lst"
   Delete "$INSTDIR\files.pending.lst"
@@ -600,6 +634,11 @@ Section "-注册与安装信息" SEC_REGISTER
   ClearErrors
   CopyFiles /SILENT "$StageRoot\files.pending.lst" "$INSTDIR"
   IfErrors install_failed
+  ; 系统保护目录之外的安装目录必须在放入程序文件之前收紧权限。
+  Call InstallDirectoryIsSystemManaged
+  ${If} $R8 == 0
+    Call HardenInstallDirectory
+  ${EndIf}
   !insertmacro InstallLog "INFO: 开始提交新文件"
   Call CommitStagedPayload
 
@@ -724,7 +763,20 @@ Function un.onInit
   SetRegView 64
   ReadRegStr $0 HKLM "${PRODUCT_KEY}" "InstallDir"
   ${If} $0 != $INSTDIR
-  ${OrIf} $INSTDIR != "$PROGRAMFILES64\Weasel-RS"
+    MessageBox MB_OK|MB_ICONSTOP "安装目录校验失败，拒绝注销或删除文件。" /SD IDOK
+    SetErrorLevel 1
+    Quit
+  ${EndIf}
+  ; 登记的目录还必须是普通的绝对路径：不能是磁盘根目录、系统目录或用户目录。
+  StrCpy $R9 $INSTDIR
+  Call un.NormalizeDirectory
+  Call un.DirectoryIsWellFormed
+  StrCpy $R6 $R8
+  StrCpy $R9 $INSTDIR
+  Call un.DirectoryIsProtected
+  ; 合法且不受保护时结果为 1。
+  IntOp $R6 $R6 - $R8
+  ${If} $R6 != 1
     MessageBox MB_OK|MB_ICONSTOP "安装目录校验失败，拒绝注销或删除文件。" /SD IDOK
     SetErrorLevel 1
     Quit
@@ -788,6 +840,7 @@ Section "Uninstall"
   ${EnableX64FSRedirection}
   IfErrors uninstall_failed
   StrCmp $0 0 0 uninstall_failed
+  Call un.RemoveUiAccessTrust
   Delete "$SMPROGRAMS\小狼毫RS\小狼毫RS.lnk"
   Delete "$SMPROGRAMS\小狼毫RS\小狼毫RS算法服务.lnk"
   Delete "$SMPROGRAMS\小狼毫RS\卸载.lnk"

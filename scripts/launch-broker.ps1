@@ -4,6 +4,8 @@ param(
     [Parameter(Mandatory)][string]$InstallDirectory,
     [ValidateSet('Launch', 'PostInstall', 'PostUninstall')]
     [string]$Mode = 'Launch',
+    # Rime user data directory chosen for the desktop user (PostInstall only).
+    [string]$UserDataDir,
     [switch]$ValidateOnly
 )
 
@@ -230,6 +232,16 @@ public static class Unelevated
         'PostInstall' { '--post-install' }
         'PostUninstall' { '--post-uninstall' }
         default { $null }
+    }
+    if ($UserDataDir) {
+        if ($Mode -ne 'PostInstall') { throw 'UserDataDir is only valid with -Mode PostInstall.' }
+        # The path is passed on a command line: keep it a plain absolute local path.
+        # (The colon after the drive letter is the only one allowed.)
+        if ($UserDataDir -notmatch '^[A-Za-z]:\\' -or $UserDataDir.Substring(2) -match '[:"*?<>|]' -or
+            $UserDataDir.EndsWith('\')) {
+            throw "UserDataDir must be an absolute local path without quotes or wildcards: $UserDataDir"
+        }
+        $arguments += " --user-data-dir `"$UserDataDir`""
     }
     $wait = $Mode -ne 'Launch'
     $stage = "$Mode unelevated broker command"

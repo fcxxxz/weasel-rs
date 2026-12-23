@@ -23,7 +23,7 @@ Function ProvisionCurrentUser
   SetOutPath "$PLUGINSDIR"
   File "${PROJECT_ROOT}\scripts\launch-broker.ps1"
   SetOutPath "$SYSDIR"
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "$PLUGINSDIR\launch-broker.ps1" -InstallDirectory "$INSTDIR" -Mode PostInstall'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "$PLUGINSDIR\launch-broker.ps1" -InstallDirectory "$INSTDIR" -Mode PostInstall -UserDataDir "$UserDataDir"'
   Pop $0
   Pop $1
   SetOutPath "$INSTDIR"
