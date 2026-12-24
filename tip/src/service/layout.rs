@@ -172,7 +172,9 @@ impl TextService {
         request_id: u64,
     ) -> Result<()> {
         let visit = state.visit.load(Ordering::Acquire);
-        if !self.activated.load(Ordering::Acquire)
+        // UILess 宿主只允许通过 UIElement 协商显示界面，独立模式提示不参与此协商。
+        if self.ui_less.load(Ordering::Acquire)
+            || !self.activated.load(Ordering::Acquire)
             || !state.alive.load(Ordering::Acquire)
             || self.faulted.load(Ordering::Acquire)
             || *self.lock(&self.focused_context)? != Some(state.id)

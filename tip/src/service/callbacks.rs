@@ -9,7 +9,7 @@ use key_event::KeyCallback;
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     /// 接受 TSF 激活请求，并在 COM 边界内完成线程管理器订阅及初始状态同步。
     fn Activate(&self, ptim: Ref<'_, ITfThreadMgr>, tid: TfClientId) -> Result<()> {
-        boundary::guard(Some(&self.faulted), || self.activate_tsf(ptim, tid, false))
+        boundary::guard(Some(&self.faulted), || self.activate_tsf(ptim, tid, 0))
     }
 
     /// 停用 TIP：返回前必须先释放线程管理器，其余清理若遇重入则延后到更新窗口重试。
@@ -28,10 +28,10 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
 }
 
 impl ITfTextInputProcessorEx_Impl for TextService_Impl {
-    /// 处理带安全模式标志的 TSF 激活请求。
+    /// 处理带安全模式、UILess 等标志的 TSF 激活请求。
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: TfClientId, dwflags: u32) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
-            self.activate_tsf(ptim, tid, dwflags & TF_TMF_SECUREMODE as u32 != 0)
+            self.activate_tsf(ptim, tid, dwflags)
         })
     }
 }

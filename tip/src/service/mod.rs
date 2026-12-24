@@ -52,8 +52,9 @@ use crate::bindings::{
     LPARAM, RECT, S_FALSE, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_ATTR_INPUT, TF_CT_NONE,
     TF_DA_COLOR, TF_DA_COLOR_0, TF_DISPLAYATTRIBUTE, TF_ES_ASYNCDONTCARE, TF_ES_READ,
     TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY, TF_LS_DOT, TF_SELECTION, TF_SELECTIONSTYLE,
-    TF_TMF_SECUREMODE, TfClientId, TfEditCookie, TfGuidAtom, TfLayoutCode, VARIANT, VARIANT_0,
-    VARIANT_0_0, VARIANT_0_0_0, VARTYPE, VT_I4, VT_UNKNOWN, WPARAM,
+    TF_TMF_SECUREMODE, TF_TMF_UIELEMENTENABLEDONLY, TfClientId, TfEditCookie, TfGuidAtom,
+    TfLayoutCode, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VARTYPE, VT_I4, VT_UNKNOWN,
+    WPARAM,
 };
 use crate::session::Session;
 use crate::{bindings, boundary, update_window};
@@ -126,6 +127,8 @@ pub(crate) struct TextService {
     display_attribute_atom: Mutex<Option<TfGuidAtom>>,
     /// 宿主 TSF 是否处于安全模式。
     secure_mode: AtomicBool,
+    /// 宿主 TSF 是否要求通过 UIElement 控制界面。
+    ui_less: AtomicBool,
     /// 保证此 COM 服务实例存活期间实现模块不会卸载。
     _module: ModuleLease,
 }
@@ -177,6 +180,7 @@ impl TextService {
             registration: Mutex::default(),
             display_attribute_atom: Mutex::new(None),
             secure_mode: AtomicBool::new(false),
+            ui_less: AtomicBool::new(false),
             _module: ModuleLease::new(),
         }
     }

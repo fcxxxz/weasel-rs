@@ -69,7 +69,7 @@ impl TextService_Impl {
         &self,
         thread_mgr: Ref<'_, ITfThreadMgr>,
         tid: TfClientId,
-        secure_mode: bool,
+        flags: u32,
     ) -> Result<()> {
         if self.deactivating.load(Ordering::Acquire) {
             return Err(Error::from_hresult(boundary::E_PENDING));
@@ -90,7 +90,7 @@ impl TextService_Impl {
                 tid,
                 owner.cast()?,
                 owner.cast()?,
-                secure_mode,
+                flags,
                 generation,
             )?;
             let window = update_window::UpdateWindow::new(self.to_object())?;
@@ -135,7 +135,7 @@ impl TextService {
         tid: TfClientId,
         sink: ITfThreadMgrEventSink,
         key_sink: ITfKeyEventSink,
-        secure_mode: bool,
+        flags: u32,
         generation: u64,
     ) -> Result<()> {
         let Some(thread_mgr) = thread_mgr.to_owned() else {
@@ -188,7 +188,12 @@ impl TextService {
         }
         // 后续步骤可能重入 `Deactivate`，不能继续持有线程管理器的引用
         drop((source, keystroke_mgr));
-        self.secure_mode.store(secure_mode, Ordering::Release);
+        self.secure_mode
+            .store(flags & TF_TMF_SECUREMODE as u32 != 0, Ordering::Release);
+        self.ui_less.store(
+            flags & TF_TMF_UIELEMENTENABLEDONLY as u32 != 0,
+            Ordering::Release,
+        );
         let mode = self.load_input_mode(generation)?;
         let mut session = Session::new(mode);
         // 后台连接线程启动失败时，TIP 仍需保证按键能正常放行给宿主，因此不将其视作激活失败

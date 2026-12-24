@@ -231,6 +231,7 @@ fn main() {
             "Windows.Win32.IS_ALPHANUMERIC_PIN",
             "Windows.Win32.IS_ALPHANUMERIC_PIN_SET",
             "Windows.Win32.TF_TMF_SECUREMODE",
+            "Windows.Win32.TF_TMF_UIELEMENTENABLEDONLY",
             "Windows.Win32.VARENUM",
             "Windows.Win32.UI.TextServices.TF_ANCHOR_START",
             "Windows.Win32.UI.TextServices.TF_ANCHOR_END",

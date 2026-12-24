@@ -110,6 +110,10 @@ impl Desk {
 
     /// 激活 TIP，但不等待其连接到 Server。
     fn activate(server: Server) -> Self {
+        Self::activate_with_flags(server, 0)
+    }
+
+    fn activate_with_flags(server: Server, flags: u32) -> Self {
         super::trace::take_violation();
         trace::ON_COMPARTMENT_READ.take();
         let apartment = ComApartment::initialize_sta().unwrap();
@@ -134,7 +138,12 @@ impl Desk {
         desk.focus_document();
         let clients: ITfClientId = desk.thread_mgr.cast().unwrap();
         let tip = unsafe { clients.GetClientId(&CLSID_TIP) }.unwrap();
-        unsafe { desk.processor.Activate(&desk.thread_mgr, tip) }.unwrap();
+        if flags == 0 {
+            unsafe { desk.processor.Activate(&desk.thread_mgr, tip) }.unwrap();
+        } else {
+            let extended: ITfTextInputProcessorEx = desk.processor.cast().unwrap();
+            unsafe { extended.ActivateEx(&desk.thread_mgr, tip, flags) }.unwrap();
+        }
         desk
     }
 
@@ -2120,6 +2129,33 @@ fn a_list_that_cannot_be_registered_stays_hidden() {
     drop(kept);
     desk.type_keys("i");
     desk.wait_for("候选", || host.candidates() == ["NI"]);
+}
+
+#[test]
+fn uiless_activation_suppresses_only_the_external_mode_indicator() {
+    for flags in [0, TF_TMF_UIELEMENTENABLEDONLY as u32] {
+        let desk = Desk::activate_with_flags(Server::start(), flags);
+        desk.wait_for("会话", || desk.mode().is_some());
+        let host = UiHost::attach(&desk.thread_mgr);
+        let state = desk.service.focused_state().unwrap().unwrap();
+        desk.service
+            .request_mode_indicator_layout(&state, 1)
+            .unwrap();
+        if flags == 0 {
+            desk.wait_for("模式提示位置", || desk.server.located() != 0);
+        } else {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(50) {
+                desk.pump();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(desk.server.located(), 0);
+        }
+        desk.type_keys("ni");
+        desk.wait_for("候选", || host.candidates() == ["NI"]);
+        desk.type_keys(" ");
+        desk.wait_for_text(0, "NI");
+    }
 }
 
 #[test]
