@@ -46,7 +46,9 @@ Rime 配置决定输入法的输入方案与交互，见 [Rime定制指南](http
 
 推送到 `master` 后，GitHub Actions 会运行 Windows 测试，构建 x64 和 ARM64 的完整版、Mini 版，并校验安装包。全部通过后自动发布带独立版本号的 [Release](https://github.com/fcxxxz/weasel-rs/releases)。拉取请求只做检查和构建。
 
-[上游同步](https://github.com/fcxxxz/weasel-rs/actions/workflows/sync-upstream.yml) 每小时检查一次 `ksqsf/weasel-rs` 的 `master`。有新提交时先在临时分支合并，测试和打包通过后再更新主分支并发布。发生冲突、上游修改工作流或验证失败时暂停同步，通过 GitHub Issue 通知维护者。可在 Actions 页面选择 **Sync upstream → Run workflow** 手动重试。
+[上游同步](https://github.com/fcxxxz/weasel-rs/actions/workflows/sync-upstream.yml) 每小时检查一次 `ksqsf/weasel-rs` 的 `master`。有新提交时先在临时分支合并，测试和打包通过后再更新主分支并发布。同步时保留本仓库的 `.github/workflows/`，上游对该目录的改动会单独提示审核。
+
+合并成功、拒绝合并或发布失败都会在「上游更新通知」Issue 中 @ 维护者，并附上同步记录。没有新提交或同一对提交已报告时，定时检查保持静默。可在 Actions 页面选择 **Sync upstream → Run workflow** 手动重试。
 
 <details>
 <summary>开发者选项 · 从源码构建</summary>

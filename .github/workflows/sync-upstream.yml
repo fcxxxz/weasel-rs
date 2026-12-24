@@ -2,11 +2,14 @@ name: Sync upstream
 
 on:
   schedule:
-    - cron: '17 * * * *'
+    - cron: '49 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  ISSUE_TITLE: 上游更新通知 · ksqsf/weasel-rs
 
 concurrency:
   group: upstream-sync
@@ -25,9 +28,20 @@ jobs:
       base: ${{ steps.plan.outputs.base }}
       count: ${{ steps.plan.outputs.count }}
       candidate: ${{ steps.merge.outputs.candidate }}
-      issue: ${{ steps.plan.outputs.issue }}
+      issue: ${{ steps.notice.outputs.issue }}
+      workflows: ${{ steps.merge.outputs.workflows }}
       reason: ${{ steps.merge.outputs.reason }}
     steps:
+      - name: Find notification issue
+        id: notice
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          issue=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" |
+            jq -r --arg title "$ISSUE_TITLE" '.[] | select(.user.login=="github-actions[bot]" and .title==$title) | .number' | head -n1)
+          echo "issue=$issue" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -37,23 +51,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ steps.notice.outputs.issue }}
         shell: bash
         run: |
           set -euo pipefail
           git fetch --no-tags https://github.com/ksqsf/weasel-rs.git refs/heads/master
           upstream=$(git rev-parse FETCH_HEAD)
-          if git merge-base --is-ancestor "$upstream" HEAD; then
+          # 排队期间上一轮同步可能已经更新了 master。
+          git fetch --no-tags origin refs/heads/master
+          if git merge-base --is-ancestor "$upstream" FETCH_HEAD; then
             echo "Already up to date at $upstream" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           base=$(git merge-base HEAD "$upstream")
-          issue=$(gh api --paginate "repos/$GH_REPO/issues?state=all&per_page=100" \
-            --jq '.[] | select(.user.login=="github-actions[bot]" and .title=="上游更新通知 · ksqsf/weasel-rs") | .number' | head -n1)
-          if [[ -n "$issue" && "$GITHUB_EVENT_NAME" == schedule ]]; then
+          if [[ -n "$ISSUE" && "$GITHUB_EVENT_NAME" == schedule ]]; then
             # 同一对提交失败后留待手动重试，避免每小时重复构建和发信。
             marker="<!-- sync:$GITHUB_SHA:$upstream -->"
-            bodies=$(gh api "repos/$GH_REPO/issues/$issue" --jq .body
-                     gh api --paginate "repos/$GH_REPO/issues/$issue/comments?per_page=100" \
+            bodies=$(gh api "repos/$GH_REPO/issues/$ISSUE" --jq .body
+                     gh api --paginate "repos/$GH_REPO/issues/$ISSUE/comments?per_page=100" \
                        --jq '.[] | select(.user.login=="github-actions[bot]") | .body')
             if grep -Fq "$marker" <<< "$bodies"; then
               echo "Already reported $upstream for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
@@ -63,7 +78,6 @@ jobs:
           echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "count=$(git rev-list --count HEAD..$upstream)" >> "$GITHUB_OUTPUT"
-          echo "issue=$issue" >> "$GITHUB_OUTPUT"
 
       - name: Prepare isolated merge
         id: merge
@@ -75,16 +89,22 @@ jobs:
         run: |
           set -euo pipefail
           if ! git diff --quiet "$BASE" "$UPSTREAM" -- .github/workflows; then
-            echo "reason=上游改动了 GitHub Actions 工作流，需要人工审核。" >> "$GITHUB_OUTPUT"
-            exit 1
+            echo "workflows=true" >> "$GITHUB_OUTPUT"
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if ! git merge --no-ff -m "Merge ksqsf/weasel-rs master at $UPSTREAM" "$UPSTREAM"; then
-            echo "reason=合并失败，请检查冲突文件。" >> "$GITHUB_OUTPUT"
-            git diff --name-only --diff-filter=U >> "$GITHUB_STEP_SUMMARY"
+          if ! git merge --no-ff --no-commit "$UPSTREAM"; then
+            # 工作流冲突可以在下面解决，其他合并错误必须中止。
+            git rev-parse --verify MERGE_HEAD > /dev/null
+          fi
+          git restore --source=HEAD --staged --worktree -- .github/workflows
+          git diff --cached --quiet HEAD -- .github/workflows
+          if ! git diff --quiet --diff-filter=U; then
+            echo "reason=存在合并冲突，冲突文件见同步记录。" >> "$GITHUB_OUTPUT"
+            git diff --name-only --diff-filter=U | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+          git commit -m "Merge ksqsf/weasel-rs master at $UPSTREAM"
           git push origin "HEAD:refs/heads/automation/sync-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           echo "candidate=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
@@ -99,7 +119,7 @@ jobs:
 
   notify:
     needs: [prepare, verify]
-    if: always() && needs.prepare.outputs.upstream != ''
+    if: always() && needs.prepare.result != 'skipped' && (needs.prepare.result != 'success' || needs.prepare.outputs.upstream != '')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -113,6 +133,8 @@ jobs:
       CANDIDATE: ${{ needs.prepare.outputs.candidate }}
       ISSUE: ${{ needs.prepare.outputs.issue }}
       REASON: ${{ needs.prepare.outputs.reason }}
+      WORKFLOWS: ${{ needs.prepare.outputs.workflows }}
+      PREPARE: ${{ needs.prepare.result }}
       RESULT: ${{ needs.verify.result }}
       COUNT: ${{ needs.prepare.outputs.count }}
     steps:
@@ -120,29 +142,44 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          head=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)
-          if [[ -n "$CANDIDATE" && "$head" == "$CANDIDATE" && "$RESULT" == success ]]; then
-            status="已通过测试、合并并[发布安装包](https://github.com/$GH_REPO/releases/latest)。"
-          elif [[ -n "$CANDIDATE" && "$head" == "$CANDIDATE" ]]; then
+          if [[ "$PREPARE" == cancelled ]]; then
+            status="同步准备已取消，未合并。"
+          elif [[ "$PREPARE" != success ]]; then
+            status="拒绝合并。${REASON:-同步准备失败，请查看同步记录。}"
+          elif ! head=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha); then
+            status="无法确认 master 是否已更新，请查看同步记录。"
+          elif [[ "$head" == "$CANDIDATE" && "$RESULT" == success ]]; then
+            status="已合并，测试通过并已[发布安装包](https://github.com/$GH_REPO/releases/latest)。"
+          elif [[ "$head" == "$CANDIDATE" ]]; then
             status="已合并，发布未完成，请检查构建记录。"
           elif [[ "$head" != "$GITHUB_SHA" ]]; then
-            status="构建期间 master 有新提交，已跳过本次更新，下一轮重新检查。"
+            status="暂未合并。构建期间 master 有新提交，下一轮重新检查。"
+          elif [[ "$RESULT" == cancelled ]]; then
+            status="验证已取消，未合并。"
           else
-            status="${REASON:-测试或打包未通过，请查看构建记录。} master 保持不变。"
+            status="拒绝合并。测试、打包或更新 master 失败，请查看同步记录。"
           fi
-          cat > notice.md <<EOF
-          @$GITHUB_REPOSITORY_OWNER 上游有 $COUNT 个新提交，$status
-
-          [查看上游改动](https://github.com/ksqsf/weasel-rs/compare/$BASE...$UPSTREAM) · [本次同步记录](https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID)
-
-          <!-- sync:$GITHUB_SHA:$UPSTREAM -->
-
-          EOF
-          # 上游标题只作为缩进代码块展示，避免触发额外的用户提及。
-          gh api "repos/ksqsf/weasel-rs/compare/$BASE...$UPSTREAM" \
-            --jq '.commits[-5:][] | "    " + .sha[:7] + " " + (.commit.message | split("\n")[0] | gsub("[[:cntrl:]]"; " ") | .[:120])' >> notice.md || true
+          {
+            echo "@$GITHUB_REPOSITORY_OWNER **$status**"
+            echo
+            if [[ "$WORKFLOWS" == true ]]; then
+              echo '上游修改了 `.github/workflows/`，已保留本仓库的工作流，请单独审核上游的工作流改动。'
+              echo
+            fi
+            echo "[本次同步记录](https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID)"
+            if [[ -n "$UPSTREAM" ]]; then
+              echo " · [上游 $COUNT 个新提交](https://github.com/ksqsf/weasel-rs/compare/$BASE...$UPSTREAM)"
+              echo
+              echo "<!-- sync:$GITHUB_SHA:$UPSTREAM -->"
+              echo
+              # 上游标题只作为缩进代码块展示，避免触发额外的用户提及。
+              gh api "repos/ksqsf/weasel-rs/compare/$BASE...$UPSTREAM" \
+                --jq '.commits[-5:][] | "    " + .sha[:7] + " " + (.commit.message | split("\n")[0] | gsub("[[:cntrl:]]"; " ") | .[:120])' || true
+            fi
+          } > notice.md
+          cat notice.md >> "$GITHUB_STEP_SUMMARY"
           if [[ -z "$ISSUE" ]]; then
-            gh issue create --title '上游更新通知 · ksqsf/weasel-rs' --body-file notice.md
+            gh issue create --title "$ISSUE_TITLE" --body-file notice.md
           else
             gh issue comment "$ISSUE" --body-file notice.md
           fi

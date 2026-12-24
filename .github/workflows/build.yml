@@ -41,6 +41,11 @@ jobs:
       - name: Prepare build environment
         run: ./scripts/prepare-ci.ps1 -Architecture x64
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
       - name: Check generated files
         run: |
           node ./scripts/generate-schemas.mjs --check
@@ -94,6 +99,11 @@ jobs:
 
       - name: Prepare build environment
         run: ./scripts/prepare-ci.ps1 -Architecture ${{ matrix.architecture }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Build and package
         id: build
