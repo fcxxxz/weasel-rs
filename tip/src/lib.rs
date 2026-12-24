@@ -4,6 +4,9 @@
 //! 编辑会话及 TSF 对象仍遵守宿主要求的 apartment 线程边界。
 #![allow(non_snake_case)]
 
+#[cfg(panic = "abort")]
+compile_error!("weasel-tip 依赖 catch_unwind 隔离 panic，不能使用 panic = \"abort\"");
+
 mod bindings;
 mod boundary;
 mod class_factory;

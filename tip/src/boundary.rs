@@ -2,12 +2,37 @@
 //!
 //! 可预期失败仍通过 `Result` 返回；panic 被限制在 Rust 内，并可将 TIP 实例置为故障态，
 //! 之后不再继续编辑。此模块不替代各调用点对线程、锁和对象生命周期的约束。
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Mutex, MutexGuard, atomic::Ordering};
+use crate::bindings::S_OK;
+use std::panic::{AssertUnwindSafe, Location, catch_unwind};
+use std::sync::{Mutex, MutexGuard, Once, atomic::Ordering};
 use windows_core::{Error, Result};
 
 pub(crate) use crate::bindings::E_FAIL;
 pub(crate) use crate::bindings::E_PENDING;
+
+// windows-core 的默认 weak reference 可在对象析构后继续调用 DLL 内的 vtable，且不持有 ModuleLease。
+macro_rules! no_weak_reference {
+    ($ty:ty) => {
+        impl windows_core::imp::IWeakReferenceSource_Impl for $ty {
+            fn GetWeakReference(&self) -> windows_core::Result<windows_core::imp::IWeakReference> {
+                Err(windows_core::Error::from_hresult(
+                    crate::bindings::E_NOTIMPL,
+                ))
+            }
+        }
+    };
+}
+pub(crate) use no_weak_reference;
+
+/// 让 panic 不经默认 hook 输出。
+///
+/// 默认 panic hook 会写宿主的 stderr，可能阻塞，消息中也可能带有用户输入。
+pub(crate) fn silence_panics() {
+    static ONCE: Once = Once::new();
+    if !cfg!(test) {
+        ONCE.call_once(|| std::panic::set_hook(Box::new(|_| {})));
+    }
+}
 
 /// 非阻塞地取得拆除期间所需的互斥锁。
 ///
@@ -25,6 +50,9 @@ pub(crate) fn try_teardown<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 ///
 /// 已故障实例直接返回 `E_FAIL`；新 panic 被捕获并标记故障，异常负载故意泄漏，以免其
 /// 析构再次 panic。该函数把失败转为 HRESULT 所需的 `Error`，调用方负责最终 ABI 映射。
+///
+/// 宿主返回 `S_OK` 但接口指针为空时，windows-core 产生 code 为 `S_OK` 的 `Error`；原样返回会让
+/// 调用者以为成功并读取未写入的输出参数，因此改为 `E_FAIL`。
 #[track_caller]
 pub(crate) fn guard<T>(
     faulted: Option<&crate::diagnostics::FaultState>,
@@ -33,18 +61,21 @@ pub(crate) fn guard<T>(
     if faulted.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err(Error::from_hresult(E_FAIL));
     }
-    let result = match catch_unwind(AssertUnwindSafe(operation)) {
+    match catch_unwind(AssertUnwindSafe(operation)) {
+        Ok(Err(error)) if error.code() == S_OK => Err(Error::from_hresult(E_FAIL)),
         Ok(result) => result,
         Err(payload) => {
-            if let Some(flag) = faulted {
-                flag.mark("panic", 0);
-            }
             // A foreign panic payload can itself panic during Drop.
             std::mem::forget(payload);
+            if let Some(flag) = faulted {
+                let site = Location::caller();
+                std::mem::forget(catch_unwind(AssertUnwindSafe(|| {
+                    flag.mark_at(site, "panic", 0);
+                })));
+            }
             Err(Error::from_hresult(E_FAIL))
         }
-    };
-    result
+    }
 }
 
 /// 尽力执行不返回结果的清理操作，并隔离其 panic。
@@ -68,6 +99,12 @@ mod tests {
         let result: Result<()> = guard(Some(&faulted), || panic!("injected"));
         assert!(result.is_err());
         assert!(guard::<()>(Some(&faulted), || panic!("must not execute")).is_err());
+    }
+
+    #[test]
+    fn a_missing_interface_is_not_reported_as_success() {
+        let result: Result<()> = guard(None, || Err(Error::empty()));
+        assert_eq!(result.unwrap_err().code(), E_FAIL);
     }
 
     #[test]

@@ -221,6 +221,10 @@ impl Engine for RimeIme {
     type Output = Output;
     type Composition = Composition;
 
+    fn is_release(action: &Action) -> bool {
+        matches!(action, Action::Key(key) if key.released)
+    }
+
     fn reset(&mut self) {
         self.load_mode();
         self.session.reset(self.held.drain(..));

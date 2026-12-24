@@ -6,8 +6,8 @@
 (* 可能交错发生焦点切换、composition 更新/取消或布局变化通知。             *)
 (*                                                                         *)
 (* 验证发出的矩形同时匹配当前输入上下文、内容版本和屏幕布局，且矩形的两个  *)
-(* 角点均来自同一次完整的物理坐标转换。Windows 的 DPI 换算函数视为黑盒，   *)
-(* 本模块仅用双屏样例验证坐标来源以及部分转换失败时的丢弃行为。            *)
+(* 角点均属于同一坐标系。Windows 的 DPI 换算函数视为黑盒，本模块仅用双屏   *)
+(* 样例验证坐标来源，以及转换失败时整体回退为 GetTextExt 原始矩形的行为。  *)
 (***************************************************************************)
 EXTENDS TsfIpc
 CONSTANT
@@ -31,15 +31,17 @@ LayoutInit ==
 \* ITfContextView::GetWnd（Remarks）允许调用成功但返回空 HWND。
 \* https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-logicaltophysicalpointforpermonitordpi
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontextview-getwnd#remarks
-\* 两组测试样例分别对应 96 DPI 主屏与主屏左侧的 144 DPI 副屏（负 X 坐标），
-\* 仅在左上、右下两个角点均转换成功时才返回物理矩形。
+\* 两组样例分别对应 96 DPI 主屏与主屏左侧的 144 DPI 副屏（负 X 坐标）：
+\* 双角点均转换成功时返回物理矩形；转换失败或无 HWND 时整体回退为原始矩形。
 Logical(s) == IF s = 1 THEN <<80, 20, 84, 36>> ELSE <<-80, 20, -76, 36>>
 Physical(s) == IF s = 1 THEN Logical(s) ELSE <<-120, 30, -114, 54>>
+Unconverted == {"first", "neither", "noWnd"}
 Bounds(s, result) ==
   LET r == Logical(s)
       p == Physical(s)
   IN CASE result = "both" -> p
-       [] result = "first" /\ "HalfScaled" \in Bugs -> <<p[1], p[2], r[3], r[4]>>
+       [] result \in Unconverted ->
+            IF result = "first" /\ "HalfScaled" \in Bugs THEN <<p[1], p[2], r[3], r[4]>> ELSE r
        [] OTHER -> <<>>
 
 ----------------------------------------------------------------------------
@@ -96,10 +98,12 @@ Fresh == /\ sent # <<>> /\ version > cancelSeq /\ preedit # <<>> /\ shown = pree
          /\ sent[1][1] = [visit |-> ctx, seq |-> version, keys |-> shown, layout |-> screen, rev |-> Len(views)]
 \* 发出的锚点必须完全新鲜，且对应的 shown 尚未提交进文档。
 CurrentAnchor == Published => Fresh /\ Range(shown) \cap Range(doc[ctx]) = {}
-\* 发出的矩形必须来自双角点均转换成功的物理坐标。
-BothCorners == Published => sent[1][2] = "both" /\ sent[2] = Physical(sent[1][1].layout)
-\* 快照新鲜且双角点转换成功时必须发出，防止靠恒定丢弃绕过安全检查。
-SendFresh == Fresh /\ sent[1][2] = "both" => Published
+\* 发出的两个角点必须属于同一坐标系：转换成功时均为物理坐标，否则均为原始坐标。
+BothCorners == Published =>
+  \/ sent[1][2] = "both" /\ sent[2] = Physical(sent[1][1].layout)
+  \/ sent[1][2] \in Unconverted /\ sent[2] = Logical(sent[1][1].layout)
+\* 快照新鲜且取得坐标时必须发出，防止靠恒定丢弃绕过安全检查。
+SendFresh == Fresh /\ sent[1][2] \in {"both"} \cup Unconverted => Published
 
 ----------------------------------------------------------------------------
 \* 可达性探针：验证时预期被违反，用于确认跨屏发布与采样过期场景均可到达。

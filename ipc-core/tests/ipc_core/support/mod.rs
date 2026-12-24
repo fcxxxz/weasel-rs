@@ -99,7 +99,7 @@ fn user_step() -> impl Strategy<Value = Step> {
 }
 
 fn mode() -> impl Strategy<Value = Mode> {
-    prop_oneof![Just(Mode::Chinese), Just(Mode::Ascii)]
+    prop_oneof![Just(Mode::Native), Just(Mode::Ascii)]
 }
 
 const CONNECT: [Step; 3] = [Step::Connect, Step::ServerHandles, Step::TipHandles];

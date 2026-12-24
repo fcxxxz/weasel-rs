@@ -13,7 +13,10 @@ TEMPORAL = ipc.TEMPORAL | {
     "NeverDestroyedPending", "AsyncFIFO", "RejectedIntact", "NoSpin", "Routing",
     "NoPhantom", "CallbackReturns", "NeverUnwritten", "NeverDeclinedCommit", "NeverRevoked",
     "InlineBatch", "CurrentLayout", "NeverDeferred", "NoEarlyStart", "UseTop", "NeverRevisited", "NeverRestart",
+    "ShownStabilizes",
 }
+# TLC 报活性性质违反时不输出性质名，check.py 按此集合匹配通用报错（负向用例一次只测一条）
+LIVENESS = {"Stabilizes", "ShownStabilizes"}
 
 
 @dataclass(frozen=True)
@@ -46,7 +49,7 @@ def model(module, spec, **defaults):
 
 
 # 状态空间随输入数、上下文数与外部故障组合呈指数增长，因此按场景分别设置边界。
-# 1. TsfIpc：编辑会话安全性、活性、缺陷注入与可达性探针
+# 1. TsfIpc：编辑会话安全性、活性、自稳定、缺陷注入与可达性探针
 base = ipc.protocol.constants | dict(N=1, Kinds={"P"}, MaxCtx=2, HostFaults=True)
 host = model("TsfIpc", "HostSpec", **base)
 safety = ["Spec", *ipc.PROTOCOL, "NoExpiredEdit", "WholeGrant", "CountOnce", "FinishOwnRange", "EndOnce",
@@ -61,6 +64,24 @@ live = model("TsfIpc", "Progress", **(base | dict(Kinds={"P", "C"})))
 progress = ["HostReleased", "KeysResolve", "OutputDrains", "CallbackReturns"]
 live("live/refusal", *progress)
 live("live/replay", *progress, N=2, MaxCtx=1)
+damaged = model("TsfIpc", "Recovering",
+                **(base | dict(MaxCtx=1, MaxConn=2, Probes=True, HostFaults=False)))
+for damage in ("phase", "view", "shown", "edits"):
+    damaged(f"stabilize/{damage}", "Stabilizes", "ShownStabilizes", Damage=damage)
+    damaged(f"reach/{damage}", expect="NeverShownLate", Damage=damage)
+damaged("stabilize/blur", "Stabilizes", "ShownStabilizes", Damage="view", MaxCtx=2)
+damaged("fault/retain-stable", expect="ShownStabilizes", bug="RetainFinished", Damage="view", MaxCtx=2)
+switched_bounds = base | dict(N=2, MaxConn=2, Probes=True, HostFaults=False, Damage="view")
+switched = model("TsfIpc", "HostSpec", **switched_bounds)
+switched("stabilize/right-window", "RightWindow", "InOrder", "NoLateWrite")
+switched("fault/trust-preedit", expect="RightWindow", bug="TrustPreedit")
+scripted = model("TsfIpc", "SwitchRecovering", **switched_bounds)
+scripted("stabilize/switch", "Stabilizes", "ShownStabilizes")
+scripted("reach/typed-before-probe", expect="NeverTypedBeforeProbe")
+damaged("fault/no-probe", expect="Stabilizes", bug="NoProbe", Damage="view")
+damaged("stabilize/protocol-only", "Stabilizes", bug="IgnoreShown", Damage="shown")
+damaged("fault/ignore-shown", expect="ShownStabilizes", bug="IgnoreShown", Damage="shown")
+damaged("fault/keep-requested", expect="ShownStabilizes", bug="KeepRequested", Damage="edits")
 host("fault/inline", expect="NoCommittedPreedit", bug="KeepCommitted", N=2, MaxCtx=1)
 host("fault/delivery", expect="DeliveryMatches", bug="SkipDelivery")
 host("fault/fifo", expect="AsyncFIFO", bug="OutOfOrder", N=2)

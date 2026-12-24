@@ -13,6 +13,46 @@ enum Field {
     Refused,
 }
 
+/// 选区及其两侧的文字。
+#[derive(Clone, Debug)]
+struct Surroundings {
+    before: String,
+    selected: String,
+    after: String,
+    is_reversed: bool,
+}
+
+impl Surroundings {
+    fn with(&self, text: &str) -> String {
+        [&self.before, text, &self.after].concat()
+    }
+}
+
+/// 至少含 `least` 段文字，包括换行、合成字符和代理对。
+fn passage(least: usize) -> impl Strategy<Value = String> {
+    let pieces = vec![
+        "中文",
+        "ab",
+        " ",
+        "\r\n",
+        "e\u{301}",
+        "😀",
+        "👨\u{200d}👩",
+        "𠀀",
+    ];
+    prop::collection::vec(prop::sample::select(pieces), least..4).prop_map(|pieces| pieces.concat())
+}
+
+fn surroundings(least: usize) -> impl Strategy<Value = Surroundings> {
+    let texts = (passage(least), passage(0), passage(least));
+    (texts, any::<bool>()).prop_map(|((before, selected, after), is_reversed)| Surroundings {
+        is_reversed: is_reversed && !selected.is_empty(),
+        before,
+        selected,
+        after,
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Finish {
     Commit,
@@ -22,6 +62,48 @@ enum Finish {
 }
 
 impl Desk {
+    fn fill(&self, surroundings: &Surroundings) {
+        let Surroundings {
+            before,
+            selected,
+            after,
+            is_reversed,
+        } = surroundings;
+        self.store().fill(before, selected, after, *is_reversed);
+        self.pump();
+    }
+
+    fn reactivate(&self) -> Result<(), TestCaseError> {
+        let clients: ITfClientId = self.thread_mgr.cast()?;
+        let tip = unsafe { clients.GetClientId(&CLSID_TIP) }?;
+        unsafe { self.processor.Activate(&self.thread_mgr, tip) }.ok()?;
+        self.wait_for("重新连接", || self.mode().is_some());
+        Ok(())
+    }
+
+    fn finish(&mut self, finish: Finish) -> Result<(), TestCaseError> {
+        match finish {
+            Finish::Commit => self.press(SPACE),
+            Finish::Focus => self.focus_at_once(1),
+            Finish::Terminate => {
+                let services: ITfContextOwnerCompositionServices =
+                    self.documents[0].context.cast()?;
+                unsafe { services.TerminateComposition(None) }.ok()?;
+            }
+            Finish::Deactivate => {
+                unsafe { self.processor.Deactivate() }.ok()?;
+                prop_assert!(
+                    self.service
+                        .registration
+                        .try_lock()
+                        .is_ok_and(|r| r.thread_mgr.is_none()),
+                    "Released"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// 触发一次 Enter 补发并仅派发窗口消息，将注入的 Down/Up 留在系统队列中待测，返回其 `extra_info`。
     fn delayed_enter(&self) -> Result<usize, TestCaseError> {
         self.store().set_editing(Editing::Postponed);
@@ -198,7 +280,7 @@ proptest! {
         prop_assert_eq!(desk.compartment_value(&CONVERSION), flags);
         desk.server.set_hangs(false);
         desk.wait_for("模式确认", || desk.service.session.try_lock().is_ok_and(|s| !s.is_switching_mode()));
-        prop_assert_eq!(desk.mode(), Some(Mode::Chinese));
+        prop_assert_eq!(desk.mode(), Some(Mode::Native));
         prop_assert_eq!(desk.compartment_value(&OPEN), 1);
         prop_assert_eq!(desk.compartment_value(&CONVERSION), flags);
 
@@ -394,7 +476,7 @@ proptest! {
         let focused = || desk.service.focused_state().ok().flatten().map(|state| state.context.clone());
         if reactivate {
             unsafe { desk.processor.Deactivate() }.ok()?;
-            prop_assert!(desk.service.thread_mgr.try_lock().is_ok_and(|m| m.is_none()), "Released");
+            prop_assert!(desk.service.registration.try_lock().is_ok_and(|r| r.thread_mgr.is_none()), "Released");
             let clients: ITfClientId = desk.thread_mgr.cast()?;
             let tip = unsafe { clients.GetClientId(&CLSID_TIP) }?;
             unsafe { desk.processor.Activate(&desk.thread_mgr, tip) }.ok()?;
@@ -452,22 +534,181 @@ proptest! {
         }
         desk.wait_for_text(0, &text);
         desk.wait_for("隐藏时撤回锚点", || !desk.server.has_anchor());
-        match finish {
-            Finish::Commit => desk.press(SPACE),
-            Finish::Focus => desk.focus_at_once(1),
-            Finish::Terminate => {
-                let services: ITfContextOwnerCompositionServices = desk.documents[0].context.cast()?;
-                unsafe { services.TerminateComposition(None) }.ok()?;
-            }
-            Finish::Deactivate => {
-                unsafe { desk.processor.Deactivate() }.ok()?;
-                prop_assert!(desk.service.thread_mgr.try_lock().is_ok_and(|m| m.is_none()), "Released");
-            }
-        }
+        desk.finish(finish)?;
         desk.wait_for("结束组字", || !desk.is_composing_in(0));
         desk.wait_for("结束候选", || host.lifecycle().active.get().is_none());
         prop_assert_eq!(host.lifecycle().violation.get(), None, "Paired");
         prop_assert!(host.candidates().is_empty());
+        desk.check_store()?;
+    }
+
+    /// 正文和 preedit 只替换选中的文字，两侧保持不变。
+    #[test]
+    fn replace_selection_in_place(
+        around in surroundings(0),
+        letters in "[a-w]{1,3}",
+        next in "[a-w]{1,3}",
+        shows_preedit in any::<bool>(),
+    ) {
+        let desk = Desk::new();
+        desk.fill(&around);
+        let first = letters.to_ascii_uppercase();
+        if shows_preedit {
+            desk.type_keys(&letters);
+            desk.wait_for_text(0, &around.with(&letters));
+        }
+        desk.store().set_editing(Editing::Postponed);
+        if !shows_preedit {
+            desk.type_keys(&letters);
+        }
+        desk.press(SPACE);
+        desk.type_keys(&next);
+        desk.wait_for("正文与下一段 preedit", || desk.pending_edit() == (1, next.clone()));
+        desk.store().set_editing(Editing::Allowed);
+        desk.wait_for_text(0, &around.with(&format!("{first}{next}")));
+        desk.press(SPACE);
+        let committed = format!("{first}{}", next.to_ascii_uppercase());
+        desk.wait_for_text(0, &around.with(&committed));
+        let caret = (around.before + &committed).encode_utf16().count() as i32;
+        prop_assert_eq!(desk.store().selection(), (caret, caret));
+        desk.check_store()?;
+    }
+
+    /// 宿主拒绝写入 preedit 或正文时，重试和清理只涉及已显示的 preedit；从未显示时选区也保持不变。
+    #[test]
+    fn refusal_preserves_surroundings(
+        around in surroundings(0),
+        letters in "[a-w]{1,3}",
+        shows_preedit in any::<bool>(),
+        commits in any::<bool>(),
+        refusals in 1..=3u32,
+    ) {
+        let desk = Desk::new();
+        desk.fill(&around);
+        let selection = desk.store().selection();
+        if shows_preedit {
+            desk.type_keys(&letters);
+            desk.wait_for_text(0, &around.with(&letters));
+        }
+        desk.store().set_editing(Editing::Postponed);
+        if !shows_preedit {
+            desk.type_keys(&letters);
+        }
+        desk.press(if commits { SPACE } else { b'K'.into() });
+        desk.wait_for("等待写入", || desk.queued());
+        desk.store().refuse_text(refusals);
+        desk.store().set_editing(Editing::Allowed);
+        desk.wait_for("结束组字", || !desk.is_composing());
+        desk.store().refuse_text(0);
+        let left = match (shows_preedit, commits) {
+            (false, _) => around.selected.as_str(),
+            // 新 preedit 写入失败时，保留之前显示的编码
+            (true, false) => &letters,
+            (true, true) => "",
+        };
+        prop_assert_eq!(desk.text(0), around.with(left));
+        if !shows_preedit {
+            prop_assert_eq!(desk.store().selection(), selection);
+            prop_assert_eq!(desk.store().is_reversed(), around.is_reversed);
+        }
+        let kept = if shows_preedit { left.to_owned() } else { String::new() };
+        desk.type_keys("m ");
+        desk.wait_for_text(0, &around.with(&format!("{kept}M")));
+        desk.check_store()?;
+    }
+
+    /// 以任何方式结束输入，即使收尾延后且期间宿主修改了别处，也不改写其他文字。
+    #[test]
+    fn finish_preserves_surroundings(
+        around in surroundings(1),
+        letters in "[a-w]{1,3}",
+        is_committing in any::<bool>(),
+        finish in prop::sample::select(vec![Finish::Focus, Finish::Terminate, Finish::Deactivate]),
+        inserted in passage(0),
+        at_end in any::<bool>(),
+        inserts_first in any::<bool>(),
+    ) {
+        let mut desk = Desk::new();
+        desk.fill(&around);
+        desk.type_keys(&letters);
+        desk.wait_for_text(0, &around.with(&letters));
+        desk.store().set_editing(Editing::Postponed);
+        if is_committing {
+            desk.press(SPACE);
+            desk.wait_for("等待写入", || desk.queued());
+        }
+        let store = desk.documents[0].store.clone();
+        let edit = || {
+            let position = if at_end { store.text().encode_utf16().count() as i32 } else { 0 };
+            store.insert(position, &inserted);
+        };
+        if inserts_first {
+            edit();
+        }
+        if matches!(finish, Finish::Terminate) {
+            store.allow_editing_later();
+        }
+        desk.finish(finish)?;
+        if !inserts_first {
+            edit();
+        }
+        store.set_editing(Editing::Allowed);
+        desk.wait_for("结束组字", || !desk.is_composing_in(0));
+        desk.pump();
+        let left = match finish {
+            _ if !is_committing => letters,
+            Finish::Terminate => letters.to_ascii_uppercase(),
+            _ => String::new(),
+        };
+        let text = around.with(&left);
+        let expected = if at_end { text + &inserted } else { inserted + &text };
+        prop_assert_eq!(desk.text(0), expected);
+        desk.check_store()?;
+    }
+
+    /// 宿主仍持有已撤销的候选列表时，对它的任何调用都不影响新列表。
+    #[test]
+    fn stale_ui_element_is_inert(
+        finish in prop::sample::select(vec![Finish::Commit, Finish::Focus, Finish::Terminate, Finish::Deactivate]),
+        shows_old in any::<bool>(),
+        shows_new in any::<bool>(),
+        calls in prop::collection::vec(0..4u8, 1..6),
+    ) {
+        let mut desk = Desk::new();
+        let host = UiHost::attach(&desk.thread_mgr);
+        desk.type_keys("n");
+        desk.wait_for("旧列表", || host.candidates() == ["N"]);
+        let old = host.list().unwrap();
+        host.show(shows_old);
+        desk.finish(finish)?;
+        desk.wait_for("撤回旧列表", || host.lifecycle().active.get().is_none());
+        if matches!(finish, Finish::Deactivate) {
+            desk.reactivate()?;
+        }
+        desk.type_keys("k");
+        desk.wait_for("新列表", || host.candidates() == ["K"]);
+        host.show(shows_new);
+        desk.wait_for("同步锚点", || desk.server.has_anchor() == shows_new);
+        for call in calls {
+            unsafe {
+                match call {
+                    0 => old.Show(true).ok()?,
+                    1 => old.Show(false).ok()?,
+                    2 => drop(old.GetCount()?),
+                    _ => drop(old.GetString(0)?),
+                }
+            }
+            // 先不泵消息：后续同步会按新列表的状态改正，从而掩盖短暂的错误
+            let hides = desk.service.session.try_lock().unwrap().hides_candidates();
+            prop_assert_eq!(hides, !shows_new);
+        }
+        desk.pump();
+        prop_assert_eq!(host.shown(), Some(shows_new));
+        prop_assert_eq!(host.candidates(), ["K"]);
+        prop_assert_eq!(desk.server.has_anchor(), shows_new);
+        desk.press(SPACE);
+        desk.wait_for("撤回新列表", || host.lifecycle().active.get().is_none());
+        prop_assert_eq!(host.lifecycle().violation.get(), None, "Paired");
         desk.check_store()?;
     }
 }

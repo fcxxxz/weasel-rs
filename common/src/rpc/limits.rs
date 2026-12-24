@@ -1,7 +1,7 @@
 //! RPC 边界限制与运行时调优参数。
 
 /// 跨进程消息的字段级协议限制。
-pub(super) mod protocol {
+pub(crate) mod protocol {
     /// 请求 ID 为零表示无需响应的事件。
     pub const EVENT_REQUEST_ID: u64 = 0;
     /// 正常请求使用的首个 ID；后续 ID 单调递增。

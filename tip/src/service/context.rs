@@ -40,8 +40,8 @@ pub(super) struct ContextState {
     pub editing: AtomicBool,
     /// 安全输入策略探测结果；取值定义于 `secure_input` 模块。
     pub secure_field: AtomicU8,
-    /// 上次安全字段探测结果是否已过期；为 `true` 时需重新探测后才能把按键交给 Rime。
-    pub secure_field_stale: AtomicBool,
+    /// 上次探测结果是否仍有效，取值定义于 `secure_input` 模块；失效时需重新探测后才能把按键交给 Rime。
+    pub secure_field_freshness: AtomicU8,
     /// 本次聚焦期间是否已成功读取过输入框类型。
     pub secure_field_known: AtomicBool,
     /// 此上下文安全输入属性的探测计划。
@@ -52,6 +52,21 @@ pub(super) struct ContextState {
     pub secure_user_override: AtomicBool,
     /// 在 TSF 事件源注册的 Sink cookie；停止时解除订阅。
     cookies: Mutex<Vec<u32>>,
+}
+
+/// 捕获一次操作开始时的上下文快照，用于宿主回调返回后核对有效性。
+#[derive(Clone)]
+pub(super) struct Visit {
+    pub state: Arc<ContextState>,
+    generation: u64,
+    pub number: u64,
+}
+
+impl Visit {
+    /// 是否仍为同一次输入，不论焦点是否在此。
+    pub fn is_same(&self) -> bool {
+        self.state.is_same_visit(self.number)
+    }
 }
 
 impl ContextState {
@@ -111,7 +126,7 @@ impl TextService {
         Ok(self
             .lock(&self.contexts)?
             .iter()
-            .find(|state| state.identity == identity)
+            .find(|state| state.identity.as_raw() == identity.as_raw())
             .cloned())
     }
 
@@ -159,7 +174,7 @@ impl TextService {
             layout: Mutex::default(),
             editing: AtomicBool::new(false),
             secure_field: AtomicU8::new(secure_input::UNAVAILABLE),
-            secure_field_stale: AtomicBool::new(true),
+            secure_field_freshness: AtomicU8::new(secure_input::EXPIRED),
             secure_field_known: AtomicBool::new(false),
             secure_probe: Mutex::default(),
             secure_bypass_active: AtomicBool::new(false),
@@ -183,8 +198,17 @@ impl TextService {
             state.stop();
             return Err(error);
         }
-        // 订阅和退订都可能重入，发布前再次检查容量。
+        // 订阅和退订都可能重入，发布前再次检查容量和是否已登记同一 context。
         let mut contexts = self.lock(&self.contexts)?;
+        let registered = contexts
+            .iter()
+            .find(|known| known.identity.as_raw() == state.identity.as_raw())
+            .cloned();
+        if let Some(registered) = registered {
+            drop(contexts);
+            state.stop();
+            return Ok(registered);
+        }
         if contexts.len() >= MAX_CONTEXTS {
             return Err(Error::from_hresult(boundary::E_FAIL));
         }
@@ -195,37 +219,92 @@ impl TextService {
     /// 将焦点切换到新的上下文，并退出原上下文的输入状态。
     ///
     /// 切换前会先尝试同步写入队列中尚未落盘的内容，否则只能将其丢弃，确保旧上下文的文本不会误写到新输入框中。
+    ///
+    /// 若 `focus` 已过期（重入期间收到更新的焦点通知），直接返回 `false`。
     pub(super) fn focus_context(
         &self,
         next: Option<Arc<ContextState>>,
+        focus: u64,
         owner: &IUnknown,
-    ) -> Result<()> {
-        let id = next.as_ref().map(|state| state.id);
+    ) -> Result<bool> {
+        if self.focus_serial() != focus {
+            return Ok(false);
+        }
+        // 停用期间宿主仍可能通知新的焦点
+        if next.is_some() && self.deactivating.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let returned = self.lock(&self.focus_lost_at)?.take().is_some();
-        if *self.lock(&self.focused_context)? == id {
+        if *self.lock(&self.focused_context)? == next.as_ref().map(|state| state.id) {
             if returned && let Some(state) = next {
-                state.secure_field_stale.store(true, Ordering::Release);
+                state.expire_secure_field();
                 let _ = self.request_composition_layout(&state);
             }
-            return Ok(());
+            return Ok(self.focus_serial() == focus);
         }
         if let Some(previous) = self.focused_state()? {
             self.edit_now(&previous, owner)?;
-            self.leave(composition::Uncommitted::Keep)?;
+            if self.focus_serial() != focus {
+                return Ok(false);
+            }
+            self.leave(&self.visit(&previous), composition::Uncommitted::Keep)?;
         }
-        *self.lock(&self.focused_context)? = id;
-        self.lock(&self.tested_key)?.take();
+        // 写入期间宿主也可能销毁了 `next`
+        let next = next.filter(|state| state.alive.load(Ordering::Acquire));
+        let mut previous_caret = None;
+        if let Some(state) = &next {
+            state.reset_secure_field();
+            previous_caret = self.lock(&state.caret)?.take();
+        }
+        let focus = {
+            // 先更新内部焦点状态再调用宿主，防止重入看到半更新状态
+            let mut session = self.lock(&self.session)?;
+            let mut focused = self.lock(&self.focused_context)?;
+            *focused = next.as_ref().map(|state| state.id);
+            session.set_focused(next.is_some());
+            self.focus_serial.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        drop(previous_caret);
         if let Some(state) = next {
-            state.secure_user_override.store(false, Ordering::Release);
-            state.secure_field_stale.store(true, Ordering::Release);
-            state.secure_field_known.store(false, Ordering::Release);
-            self.lock(&state.caret)?.take();
             self.request_caret(&state, owner)?;
         }
-        self.lock(&self.session)?.set_focused(id.is_some());
         self.finish_leftovers(owner)?;
         self.publish_candidates()?;
-        self.refresh_language_bar()
+        self.refresh_language_bar()?;
+        Ok(self.focus_serial() == focus)
+    }
+
+    pub(super) fn focus_serial(&self) -> u64 {
+        self.focus_serial.load(Ordering::Acquire)
+    }
+
+    /// 递增焦点序号，使未完成的旧焦点切换失效（同焦点也需调用；停用期间不递增）。
+    pub(super) fn notice_focus(&self) -> u64 {
+        if self.deactivating.load(Ordering::Acquire) {
+            return self.focus_serial();
+        }
+        self.focus_serial.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(super) fn visit(&self, state: &Arc<ContextState>) -> Visit {
+        Visit {
+            state: state.clone(),
+            generation: self.generation.load(Ordering::Acquire),
+            number: state.visit.load(Ordering::Acquire),
+        }
+    }
+
+    /// 服务是否仍处于 `generation` 对应的那次激活。
+    pub(super) fn is_activation(&self, generation: u64) -> bool {
+        self.activated.load(Ordering::Acquire)
+            && self.generation.load(Ordering::Acquire) == generation
+    }
+
+    /// 操作是否仍属于当前的激活、焦点和输入。只读取本地状态。
+    pub(super) fn is_current(&self, visit: &Visit) -> Result<bool> {
+        Ok(self.is_activation(visit.generation)
+            && visit.is_same()
+            && self.is_focused(&visit.state)?)
     }
 
     pub(super) fn is_focused(&self, state: &ContextState) -> Result<bool> {
@@ -242,16 +321,28 @@ impl TextService {
     }
 
     /// 停止并移除指定上下文；仍在编辑时保留它，稍后重试。
-    pub(super) fn remove_context(&self, state: &ContextState, owner: &IUnknown) -> Result<()> {
-        if self.is_focused(state)? {
-            self.focus_context(None, owner)?;
+    ///
+    /// 若移除使它失去焦点，返回当时的 [`Self::focus_serial`]，供调用方改为聚焦其他 context；
+    /// 期间宿主另有焦点通知时返回 `None`。
+    pub(super) fn remove_context(
+        &self,
+        state: &ContextState,
+        owner: &IUnknown,
+    ) -> Result<Option<u64>> {
+        let mut released = None;
+        if self.is_focused(state)? && self.focus_context(None, self.focus_serial(), owner)? {
+            released = Some(self.focus_serial());
         }
         if !state.stop() {
             self.faulted.request_maintenance();
-            return Ok(());
+            return Ok(released);
+        }
+        // 上面的步骤可能重入并让它重新取得焦点
+        if self.is_focused(state)? {
+            self.focus_context(None, self.focus_serial(), owner)?;
         }
         self.lock(&self.contexts)?
             .retain(|known| known.id != state.id);
-        Ok(())
+        Ok(released)
     }
 }

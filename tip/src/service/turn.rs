@@ -1,21 +1,28 @@
 //! 封装每次 TSF 回调前后的通用收发与收尾流程：收取 Server 消息、推进超时状态、请求宿主执行编辑及刷新定时器。
 use super::*;
-use crate::keyboard::{self, Key};
+use crate::keyboard;
+use weasel_ipc_core::keyboard::Tick;
 
 impl TextService {
-    /// 收取已到达的 Server 消息并推进超时状态机。`hand` 为当前正在回调中处理的按键，处理待决事件时也可能直接得出它的结果。
-    pub(super) fn receive(&self, hand: &mut Option<Key>, owner: &IUnknown) -> Result<()> {
-        let is_overdue = {
-            let mut session = self.lock(&self.session)?;
-            session.receive(hand);
-            session.is_output_overdue()
-        };
-        // 若待写内容已接近超时放弃，先尝试一次同步 edit session 写入宿主
-        if is_overdue && let Some(state) = self.focused_state()? {
-            self.edit_now(&state, owner)?;
+    /// 在按键回调之外收取已到达的 Server 消息并推进超时状态机。
+    pub(super) fn receive(&self, owner: &IUnknown) -> Result<()> {
+        self.lock(&self.session)?.receive();
+        let mut tried = None;
+        loop {
+            let tick = {
+                let mut session = self.lock(&self.session)?;
+                let tick = session.tick(false, tried);
+                session.send();
+                tick
+            };
+            let Tick::NeedsWrite(batch) = tick else {
+                return Ok(());
+            };
+            tried = Some(batch);
+            if let Some(state) = self.focused_state()? {
+                self.edit_now(&state, owner)?;
+            }
         }
-        self.lock(&self.session)?.tick(hand);
-        Ok(())
     }
 
     pub(super) fn after_callback(&self, owner: &IUnknown) -> Result<()> {
@@ -26,9 +33,12 @@ impl TextService {
         if let Some(state) = self.focused_state()? {
             self.request_edit(&state, owner)?;
             self.request_caret(&state, owner)?;
+        }
+        // 以上请求期间宿主可能切换焦点，待办请求只能交给当前的上下文
+        if let Some(state) = self.focused_state()? {
             self.replay_keys()?;
             self.run_requests(&state)?;
-            self.remember_input_mode()?;
+            self.sync_mode(true)?;
         }
         self.refresh_language_bar()?;
         let time_left = self.lock(&self.session)?.arm();

@@ -13,10 +13,12 @@ use crate::{
 use std::{ffi::c_void, ptr};
 use windows_core::{BOOL, Error, GUID, HRESULT, IUnknown, Interface, Ref, Result, implement};
 
-#[implement(IClassFactory)]
+#[implement(IClassFactory, windows_core::imp::IWeakReferenceSource)]
 struct ClassFactory {
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(ClassFactory_Impl);
 
 impl IClassFactory_Impl for ClassFactory_Impl {
     /// 创建非聚合的文本服务对象，并按 COM 请求查询接口。
@@ -41,6 +43,11 @@ impl IClassFactory_Impl for ClassFactory_Impl {
                 return Err(Error::from_hresult(CLASS_E_NOAGGREGATION));
             }
 
+            // windows-core 私有的动态转换需要两个指针宽度，COM 工厂只接受一个。
+            if unsafe { *riid } == windows_core::DYNAMIC_CAST_IID {
+                return Err(Error::from_hresult(E_NOINTERFACE));
+            }
+
             let object: IUnknown = TextService::new().into();
             let hr = unsafe { object.query(riid, ppvobject) };
             if hr.is_ok() {
@@ -62,9 +69,12 @@ impl IClassFactory_Impl for ClassFactory_Impl {
 
 /// 返回 Weasel-RS TSF 类的 COM 类工厂。
 ///
-/// 此导出函数遵循系统 COM ABI：无效指针返回 `E_POINTER`，未知 CLSID 返回
+/// 此导出函数遵循系统 COM ABI：空指针返回 `E_POINTER`，未知 CLSID 返回
 /// `CLASS_E_CLASSNOTAVAILABLE`，请求接口不受支持时返回 `E_NOINTERFACE`。返回的工厂持有
 /// 模块租约，确保 COM 尚在使用它时 DLL 不会被卸载。
+///
+/// # Safety
+/// 非空 GUID 指针必须可读，非空 `ppv` 必须可写入一个接口指针，且均满足对齐要求。
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllGetClassObject(
     rclsid: *const GUID,
@@ -80,7 +90,11 @@ pub unsafe extern "system" fn DllGetClassObject(
             if *rclsid != CLSID_WEASEL_TIP {
                 return CLASS_E_CLASSNOTAVAILABLE;
             }
+            if *riid == windows_core::DYNAMIC_CAST_IID {
+                return E_NOINTERFACE;
+            }
 
+            boundary::silence_panics();
             let factory: IClassFactory = ClassFactory {
                 _module: ModuleLease::new(),
             }
@@ -97,7 +111,10 @@ pub unsafe extern "system" fn DllGetClassObject(
 /// 结果映射到 `S_OK`/`S_FALSE`；检查时顺带回收已结束的诊断线程记录，不等待仍在运行的线程。
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if module::can_unload() { S_OK } else { S_FALSE }
+    match boundary::guard(None, || Ok(module::can_unload())) {
+        Ok(true) => S_OK,
+        _ => S_FALSE,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -127,6 +144,15 @@ pub extern "system" fn DllUnregisterServer() -> HRESULT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_references_stay_in_the_apartment_and_hold_the_module() -> Result<()> {
+        let service: IUnknown = TextService::new().into();
+        assert!(service.cast::<windows_core::imp::IAgileObject>().is_err());
+        assert!(service.cast::<windows_core::imp::IMarshal>().is_err());
+        assert!(service.downgrade()?.upgrade().is_none());
+        Ok(())
+    }
 
     #[test]
     fn factory_alone_keeps_dll_loaded() {

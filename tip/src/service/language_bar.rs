@@ -5,7 +5,6 @@
 use super::*;
 use crate::bindings::*;
 use crate::icons::taskbar_is_light;
-use std::sync::Weak;
 use weasel_common::input::Mode;
 use windows_core::{ComObject, HRESULT};
 use windows_strings::{BSTR, HSTRING, PCWSTR, w};
@@ -228,10 +227,10 @@ impl LanguageBar {
         }
         let item: ITfLangBarItemButton = self.button.to_interface();
         let manager = boundary::try_teardown(&self.manager).and_then(|mut manager| manager.take());
-        if let Some(manager) = manager {
-            unsafe {
-                let _ = manager.RemoveItem(&item);
-            }
+        if let Some(manager) = manager
+            && let Err(error) = unsafe { manager.RemoveItem(&item) }.ok()
+        {
+            crate::rpc_diagnostics::report("language-bar-remove", None, error);
         }
         let sink = boundary::try_teardown(&self.button.sink).and_then(|mut sink| sink.take());
         drop(sink);
@@ -240,11 +239,16 @@ impl LanguageBar {
 
 impl Drop for LanguageBar {
     fn drop(&mut self) {
-        self.detach();
+        boundary::cleanup(|| self.detach());
     }
 }
 
-#[implement(ITfLangBarItemButton, ITfSource)]
+#[implement(
+    ITfLangBarItemButton,
+    ITfSource,
+    windows_core::imp::IWeakReferenceSource,
+    Agile = false
+)]
 struct ModeButton {
     /// 当前焦点上下文的非拥有引用；过期或正在销毁时点击不执行操作。
     target: Mutex<Option<Weak<ContextState>>>,
@@ -269,6 +273,8 @@ struct ModeButton {
     /// 保证 COM 对象存活期间 TIP DLL 不会被卸载。
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(ModeButton_Impl);
 
 impl ModeButton {
     /// 按暂停、直通输入、未知模式和已知模式的优先级生成紧凑按钮文字。
@@ -744,23 +750,31 @@ mod tests {
 
 impl TextService {
     /// 同步语言栏展示状态；展示或刷新失败只记日志，不影响宿主文本输入。
-    ///
     pub(super) fn refresh_language_bar(&self) -> Result<()> {
-        let bar = self.lock(&self.language_bar)?.clone();
+        let bar = self.lock(&self.registration)?.language_bar.clone();
         let Some(bar) = bar else {
             return Ok(());
         };
         if self.faulted.load(Ordering::Acquire) {
             return bar.suspend();
         }
+        let focus = self.focus_serial();
         let state = self.focused_state()?;
-        let (mode, unavailable) = {
-            let session = self.lock(&self.session)?;
-            (session.mode(), session.is_unavailable())
-        };
         let bypass_rime = match &state {
             Some(state) => self.should_bypass_secure_field(state),
             None => Ok(false),
+        };
+        let can_override = state
+            .as_ref()
+            .is_some_and(|state| self.can_override_secure_field(state));
+        // 以上查询期间宿主可能切换焦点，不能再将语言栏指向原来的输入框
+        if self.focus_serial() != focus {
+            self.wake();
+            return Ok(());
+        }
+        let (mode, unavailable) = {
+            let session = self.lock(&self.session)?;
+            (session.mode(), session.is_unavailable())
         };
         // 语言栏刷新失败只记录诊断日志，不应影响正常输入
         if let Err(error) = bypass_rime.and_then(|bypass_rime| {
@@ -770,9 +784,7 @@ impl TextService {
                 unavailable,
                 false,
                 bypass_rime,
-                state
-                    .as_ref()
-                    .is_some_and(|state| self.can_override_secure_field(state)),
+                can_override,
             )
         }) {
             crate::rpc_diagnostics::report("language-bar", None, error);

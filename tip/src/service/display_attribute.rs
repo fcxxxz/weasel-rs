@@ -2,12 +2,14 @@
 use super::*;
 use crate::rpc_diagnostics::report;
 
-#[implement(ITfDisplayAttributeInfo)]
+#[implement(ITfDisplayAttributeInfo, windows_core::imp::IWeakReferenceSource)]
 /// 实现 TSF 的显示属性信息接口；该属性只读，描述当前输入组合。
 pub(super) struct DisplayAttributeInfo {
     /// 保持模块加载，避免 COM 对象存活时卸载实现代码。
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(DisplayAttributeInfo_Impl);
 
 impl DisplayAttributeInfo {
     /// 创建独立的 COM 显示属性对象。
@@ -71,7 +73,7 @@ impl ITfDisplayAttributeInfo_Impl for DisplayAttributeInfo_Impl {
     }
 }
 
-#[implement(IEnumTfDisplayAttributeInfo)]
+#[implement(IEnumTfDisplayAttributeInfo, windows_core::imp::IWeakReferenceSource)]
 /// 枚举本服务唯一的输入显示属性，游标可原子地供 COM 调用访问。
 pub(super) struct DisplayAttributeEnumerator {
     /// `0` 表示尚未返回属性，`1` 表示已耗尽。
@@ -79,6 +81,8 @@ pub(super) struct DisplayAttributeEnumerator {
     /// 枚举器存活期间保持实现模块加载。
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(DisplayAttributeEnumerator_Impl);
 
 impl DisplayAttributeEnumerator {
     /// 创建位于首项之前的枚举器。
@@ -150,11 +154,15 @@ impl IEnumTfDisplayAttributeInfo_Impl for DisplayAttributeEnumerator_Impl {
         })
     }
 
-    /// 跳过任意正数项都会耗尽这个单项枚举器。
+    /// 跳过 `ulcount` 项；剩余项不足时耗尽枚举器并返回 `S_FALSE`。
     fn Skip(&self, ulcount: u32) -> Result<()> {
         boundary::guard(None, || {
-            if ulcount != 0 {
-                self.index.store(1, Ordering::Release);
+            if ulcount == 0 {
+                return Ok(());
+            }
+            let remaining = 1 - self.index.swap(1, Ordering::AcqRel);
+            if ulcount > remaining {
+                return Err(Error::from_hresult(S_FALSE));
             }
             Ok(())
         })
@@ -276,5 +284,33 @@ impl TextService {
         range: &ITfRange,
     ) {
         let _ = self.clear_display_attribute(context, ec, range);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_only_attribute_is_enumerated_once() -> Result<()> {
+        let items: IEnumTfDisplayAttributeInfo = DisplayAttributeEnumerator::new().into();
+        let skip =
+            |count| unsafe { (Interface::vtable(&items).Skip)(Interface::as_raw(&items), count) };
+        assert_eq!(skip(2), S_FALSE);
+        unsafe { items.Reset() }.ok()?;
+        assert_eq!(skip(1), bindings::S_OK);
+        assert_eq!(skip(0), bindings::S_OK);
+        assert_eq!(skip(1), S_FALSE);
+
+        unsafe { items.Reset() }.ok()?;
+        let copy = unsafe { items.Clone() }?;
+        let mut item = None;
+        let mut fetched = 0;
+        unsafe { copy.Next(1, &mut item, &mut fetched) }.ok()?;
+        assert_eq!(fetched, 1);
+        drop((items, copy));
+        let item = item.ok_or_else(Error::empty)?;
+        assert_eq!(unsafe { item.GetGUID() }?, GUID_WEASEL_DISPLAY_ATTRIBUTE);
+        Ok(())
     }
 }

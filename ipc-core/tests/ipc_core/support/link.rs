@@ -44,12 +44,14 @@ pub struct Link {
 
     client: Client<SessionId, Action, Mode>,
     connected: bool,
+    /// 是否已有会话；此前取消的输入从未发出，视为丢失。
+    has_session: bool,
     shift_held: bool,
     applied: Seq,
 
     ideal: FakeEngine,
     expected: VecDeque<Expected>,
-    /// 被取消的 Shift 或模式切换可能已生效也可能已丢失；为 `false` 时跳过对参考模式的强断言。
+    /// 参考模式是否确定（被取消的 Shift 或未送达的模式切换会使其失效）；为 `false` 时跳过强断言。
     ideal_mode_known: bool,
 
     to_tip: VecDeque<ToTip<SessionId, Output, String, Mode>>,
@@ -72,6 +74,7 @@ impl Link {
             sabotage,
             client: Client::default(),
             connected: false,
+            has_session: false,
             shift_held: false,
             applied: Seq(0),
             ideal: FakeEngine::default(),
@@ -173,6 +176,7 @@ impl Link {
             prop_assert_eq!(mode, Some(self.ideal.mode()), "ModeHonoured");
         }
         prop_assert_eq!(mode, Some(self.probe.mode.get()), "Agreement");
+        prop_assert_eq!(self.probe.stray_releases.get(), 0, "ReleasedOnce");
         Ok(())
     }
 
@@ -197,9 +201,13 @@ impl Link {
     }
 
     fn void_expected(&mut self) {
-        // 被取消的输入可能已送达也可能丢失，因此若其中包含模式切换操作，参考模式将不再确定
+        // 已有 session 时被取消的 SetMode 仍会按序补发；Shift 状态已随取消清空，结果不确定
+        let has_session = self.has_session;
         let mut actions = self.expected.drain(..).map(|expected| expected.action);
-        if actions.any(|action| matches!(action, Action::SetMode(_) | Action::Key(Key::ShiftUp))) {
+        if actions.any(|action| match action {
+            Action::SetMode(_) => !has_session,
+            Action::Key(key) => matches!(key, Key::ShiftUp),
+        }) {
             self.ideal_mode_known = false;
         }
         self.shift_held = false;
@@ -227,8 +235,7 @@ impl Link {
         self.connected = false;
         self.to_tip.clear();
         self.client.disconnected();
-        // 断开后已取消的 void 记录会清空，只有仍在等待结果的输入继续占用窗口容量
-        assert_eq!(self.client.is_full(), self.expected.len() >= WINDOW);
+        assert!(self.client.is_full() || self.expected.len() < WINDOW);
     }
 
     fn tip_handles(&mut self) -> TestCaseResult {
@@ -245,6 +252,7 @@ impl Link {
                     // 会话重建后会沿用 TIP 已知的模式；若旧会话后续还有未同步的模式变化，则参考模式不再确定
                     self.ideal_mode_known &= known == Some(self.ideal.mode());
                 }
+                self.has_session = true;
             }
             Some(ToTip::Refused) => return Err(TestCaseError::fail("会话太多")),
             Some(ToTip::Busy | ToTip::Probed(_)) => self.client.busy(),

@@ -21,6 +21,9 @@ impl Engine for NoEngine {
     type Output = ();
     type Composition = ();
 
+    fn is_release((): &()) -> bool {
+        false
+    }
     fn reset(&mut self) {}
     fn mode(&self) {}
     fn set_mode(&mut self, (): ()) {}

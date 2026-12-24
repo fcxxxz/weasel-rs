@@ -243,7 +243,6 @@ fn input(virtual_key: u16, scan_code: u16, released: bool, id: u16) -> INPUT {
 mod system {
     use super::*;
     use crate::bindings::{GetAsyncKeyState, GetKeyboardState, SendInput};
-    use std::io::Write;
 
     /// 读取当前输入消息对应的键盘状态；读取失败时退化为全 0（视作无键按下）。
     pub fn keyboard_state() -> [u8; 256] {
@@ -261,10 +260,10 @@ mod system {
     pub fn send(inputs: &[INPUT]) {
         let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
         if sent as usize != inputs.len() {
-            let _ = writeln!(
-                std::io::stderr(),
-                "weasel-tip: key injection incomplete: {sent}/{}",
-                inputs.len()
+            crate::rpc_diagnostics::report(
+                "key-injection",
+                None,
+                format_args!("{sent}/{} sent", inputs.len()),
             );
         }
     }

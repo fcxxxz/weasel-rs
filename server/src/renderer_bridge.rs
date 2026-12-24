@@ -70,10 +70,14 @@ impl RendererPublisher {
         // Allocate while holding the watch slot's write lock so concurrent clones
         // cannot publish an older sequence after a newer one.
         self.snapshots.send_modify(|latest| {
-            snapshot.sequence = self.next_sequence();
-            snapshot.lease_ms = LEASE.as_millis() as u32;
+            self.stamp(&mut snapshot);
             *latest = Some(snapshot);
         });
+    }
+    /// 写入 `sequence` 与 `lease_ms`；调用方须持有 `snapshots` 写锁。
+    fn stamp(&self, snapshot: &mut RenderSnapshot) {
+        snapshot.sequence = self.next_sequence();
+        snapshot.lease_ms = LEASE.as_millis() as u32;
     }
     /// 递增序号并重发当前正在显示的快照，为 Renderer 侧的候选窗续租。
     fn renew(&self) {
@@ -96,18 +100,22 @@ impl RendererPublisher {
     }
     /// 隐藏指定会话中版本号不大于 `revision` 的候选窗或模式提示；如果当前显示的已是其他会话的内容，则不做处理。
     pub fn hide(&self, session_id: u64, revision: u64) {
-        let stale = self.snapshots.borrow().as_ref().is_some_and(|latest| {
-            latest.session_id == session_id
-                && latest.revision <= revision
-                && (latest.visible || latest.mode_indicator.is_some())
-        });
-        if stale {
-            self.publish(RenderSnapshot {
+        self.snapshots.send_if_modified(|latest| {
+            let Some(shown) = latest.as_mut().filter(|latest| {
+                latest.session_id == session_id
+                    && latest.revision <= revision
+                    && (latest.visible || latest.mode_indicator.is_some())
+            }) else {
+                return false;
+            };
+            *shown = RenderSnapshot {
                 session_id,
                 revision,
                 ..Default::default()
-            });
-        }
+            };
+            self.stamp(shown);
+            true
+        });
     }
     /// 返回最近一次完成的渲染器能力协商结果。
     pub fn supports_preedit(&self) -> bool {
@@ -307,6 +315,42 @@ mod render_tests {
             }
         });
         assert_eq!(receiver.borrow().as_ref().unwrap().sequence, 400);
+    }
+
+    #[test]
+    fn hiding_one_session_never_hides_another() {
+        const ROUNDS: u64 = 20_000;
+        let (publisher, receiver) = RendererPublisher::channel();
+        let show = |session_id| {
+            publisher.publish(RenderSnapshot {
+                session_id,
+                visible: true,
+                ..Default::default()
+            });
+        };
+        let start = std::sync::Barrier::new(2);
+        let mut hidden = 0;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..ROUNDS {
+                    start.wait();
+                    publisher.hide(1, u64::MAX);
+                    start.wait();
+                }
+            });
+            for _ in 0..ROUNDS {
+                show(1);
+                start.wait();
+                show(2);
+                start.wait();
+                let is_shown = receiver
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|latest| latest.session_id == 2 && latest.visible);
+                hidden += u64::from(!is_shown);
+            }
+        });
+        assert_eq!(hidden, 0);
     }
 
     #[test]

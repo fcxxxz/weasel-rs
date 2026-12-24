@@ -32,7 +32,8 @@ Keys == 1..N
 \* 确保输出队列为空时，新按键一定有空间存放
 ASSUME OutCap > Window
 ASSUME GlobalAscii => Modes
-ASSUME Damage \in {"none", "phase", "view"} /\ (Damage # "none" => MaxConn >= 2)
+\* "shown" 与 "edits" 为宿主侧损坏，仅由 TsfIpc 注入
+ASSUME Damage \in {"none", "phase", "view", "shown", "edits"} /\ (Damage # "none" => MaxConn >= 2)
 \* 当模拟 composition 状态损坏（view）时，为主动重建连接预留一次连接机会，不计入普通断线次数。
 FaultLimit == IF Damage = "view" THEN MaxConn - 1 ELSE MaxConn
 
@@ -59,7 +60,7 @@ VARIABLES
   muted,      \* 因前文被宿主拒绝而禁止继续发送的控制键集合
   dropped, swallowed,
   raw,        \* 以原始输入形式留在输入框中的按键集合
-  passes,     \* 已透传给宿主、但 Server 尚未确认的输入集合
+  passes,     \* 已透传或取消、但 Server 尚未确认处理的输入集合；断线后仍保留，恢复原 session 时补发
   applied,    \* TIP 已应用结果的最后一个 seq
   cancelSeq,  \* 取消水位：seq 不大于该值的结果一律作废；每条消息都会携带，丢包或合并均不影响语义
   confirmed,  \* Server 已确认收到的取消水位
@@ -72,7 +73,7 @@ VARIABLES
   \* comp 是当前 session 最近一次有效 Update 产生的 composition 投影，在取消或重置时清空。
   \* Renderer 能力变化不会重算 comp，且已确认的投影不会随 outbox 清理而丢失。
   \* 候选列表版本号：记录最后一次改变候选列表的 seq
-  cand,       \* TIP 当前所显示结果对应的候选列表版本号
+  cand,       \* TIP 最近采纳的结果对应的候选列表版本号；0 表示该结果没有 composition
   sCand,      \* Server 引擎当前的候选列表版本号
   sCancel,    \* Server 引擎线程已处理的取消水位
   \* 特定物理键状态（如 Shift）
@@ -123,6 +124,8 @@ Flat(q) == IF q = <<>> THEN <<>> ELSE Head(q).ks \o Flat(Tail(q))
 Up      == phase = "up"
 Orphan  == phase = "down" /\ opened
 behind  == confirmed < cancelSeq
+\* 已有 session 时保留已取消输入以便按序补发；从未连接过则视为丢失。
+Resumable == sid # 0 /\ "CancelledLost" \notin Bugs
 InFlight == Len(pending) + Cardinality(passes)
 Full    == InFlight >= Window
 
@@ -212,7 +215,7 @@ SendSync(c) ==
 CancelAll(c) == cancelSeq' = c /\ SendSync(c)
 
 \* 中英文模式与 preedit 一样由引擎权威决定：Server 每条回复都携带当时的模式，TIP 直接采纳。
-\* 模式切换本身只是一条普通输入，若因故障丢失，与普通按键一样不再补发。
+\* 模式切换本身只是一条普通输入，更换 session 后与普通按键一样不再补发。
 AnyMode == IF Modes THEN {0, 1} ELSE {0}
 
 ----------------------------------------------------------------------------
@@ -405,9 +408,9 @@ DeliverKey == \E k \in Keys :
                  \/ /\ ~IsLetter(k) /\ EmitThenPass(<<>>, k)
                     /\ cancelSeq' = k /\ Send(Input(k, k))
                     /\ IF "EventsStuck" \in Bugs
-                       THEN /\ passes' = IF Up THEN passes \cup {k} ELSE passes
+                       THEN /\ passes' = IF Resumable THEN passes \cup {k} ELSE passes
                             /\ UNCHANGED <<pending, swallowed>>
-                       ELSE /\ passes' = IF Up THEN passes \cup {k} \cup Range(pending)
+                       ELSE /\ passes' = IF Resumable THEN passes \cup {k} \cup Range(pending)
                                          ELSE passes
                             /\ pending' = <<>>
                             /\ swallowed' = swallowed \cup Range(pending)
@@ -439,7 +442,7 @@ SyncTimeout ==
         /\ UNCHANGED <<pending, doc, outq, passes, cancelSeq, c2s>>
      \/ /\ preedit = <<>> /\ ~IsLetter(k) /\ pending' = <<>>
         /\ EmitThenPass(<<>>, k)
-        /\ passes' = IF Up THEN passes \cup {k} ELSE passes
+        /\ passes' = IF Resumable THEN passes \cup {k} ELSE passes
         /\ IF "PassWithoutCancel" \in Bugs
            THEN UNCHANGED <<cancelSeq, c2s>> ELSE CancelAll(k)
   /\ UNCHANGED <<kind, aim, typed, osq, ctx, keyCtx, lastKey, preedit, muted,
@@ -462,7 +465,7 @@ GiveUp ==
         /\ lastKey' = last
         /\ keyCtx' = IF hand = <<>> THEN keyCtx ELSE [keyCtx EXCEPT ![last] = ctx]
         /\ CancelAll(last)
-  /\ passes' = IF Up THEN passes \cup Range(pending) ELSE passes
+  /\ passes' = IF Resumable THEN passes \cup Range(pending) ELSE passes
   /\ bypass' = TRUE
   /\ UNCHANGED <<kind, aim, typed, ctx, waiting, muted, swallowed, refusals,
                  applied, confirmed, link, srv, s2c, extra, count>>
@@ -473,6 +476,10 @@ Resume ==
   /\ bypass /\ ~behind /\ Up /\ ~waiting /\ bypass' = FALSE
   /\ UNCHANGED <<env, text, passes, applied, cancelSeq, confirmed, 
                  link, srv, chan, extra, count>>
+
+\* 引擎可能仍处于 composition 中；preedit 损坏丢失时凭最近未取消的回复判断。
+EngineComposing == \/ preedit # <<>>
+                   \/ cand # 0 /\ applied > cancelSeq /\ "TrustPreedit" \notin Bugs
 
 \* 切换窗口或在同一输入框内移动光标都视为切换输入上下文：已显示且尚未选字的 preedit 以原始
 \* 输入留在原输入框，未处理的排队输入全部丢弃。尚未写入的输出会先尝试立即同步写入（对应 Grant），
@@ -488,11 +495,11 @@ Blur ==
         /\ raw' = raw \cup Range(stay)
         /\ dropped' = dropped \cup (Range(preedit \o pending \o Flat(outq[ctx]))
                                      \ Range(stay \o Flat(late)))
-  /\ passes' = IF Up THEN passes \cup Range(pending) ELSE passes
+  /\ passes' = IF Resumable THEN passes \cup Range(pending) ELSE passes
   /\ pending' = <<>> /\ preedit' = <<>>
-     \* 按下状态的物理键可能在别的窗口释放，因此需要推进取消水位。若三者皆空则无需发送取消，
+     \* 按下状态的物理键可能在别的窗口释放，因此需要推进取消水位。若均无需清理则不发送取消，
      \* 以免在 bypass 期间反复切换窗口不断推迟恢复。
-  /\ IF pending = <<>> /\ preedit = <<>> /\ down <= cancelSeq
+  /\ IF pending = <<>> /\ ~EngineComposing /\ down <= cancelSeq
      THEN UNCHANGED <<cancelSeq, c2s>> ELSE CancelAll(lastKey)
   /\ UNCHANGED <<kind, aim, typed, osq, keyCtx, lastKey, waiting, muted,
                  swallowed, refusals, applied, confirmed, bypass, link, srv,
@@ -519,7 +526,8 @@ Disconnect ==
   /\ phase # "down" /\ conn < FaultLimit
   /\ \E i \in 0..Len(c2s[conn]) :
         c2s' = [c2s EXCEPT ![conn] = SubSeq(@, 1, i)]
-  /\ phase' = "down" /\ opened' = FALSE /\ s2c' = <<>> /\ passes' = {}
+  /\ phase' = "down" /\ opened' = FALSE /\ s2c' = <<>>
+  /\ passes' = IF Resumable THEN passes ELSE {}
   /\ UNCHANGED <<env, text, applied, cancelSeq, confirmed, bypass, conn, sid,
                  mode, srv, extra, count>>
 
@@ -577,13 +585,18 @@ RecvAttached ==
   /\ LET m == Head(s2c) IN
      /\ sid' = m.sid /\ mode' = m.m
      /\ IF sid \in {0, m.sid}
-        THEN \* 恢复同一 session：补发 Server 尚未见过的 pending 输入，再发 Sync 补齐最新取消水位
-             LET unseen == SelectSeq(pending, LAMBDA k :
+        THEN \* 恢复同一 session：按 seq 补发 Server 尚未见过的输入，再发 Sync 补齐最新取消水位。
+             \* 已取消的输入同样补发，其 seq 都小于 pending 中的输入
+             LET cancelled == IF "ResendSkipsCancelled" \in Bugs THEN <<>>
+                              ELSE SelectSeq([k \in 1..cancelSeq |-> k], LAMBDA k : k \in passes)
+                 unseen == SelectSeq(cancelled \o pending, LAMBDA k :
                              k > m.last \/ "EngineRepeats" \in Bugs)
              IN /\ c2s' = [c2s EXCEPT ![conn] = @
                      \o [i \in 1..Len(unseen) |-> Input(unseen[i], cancelSeq)[1]]
                      \o Sync(cancelSeq, applied)]
-                /\ confirmed' = Max(confirmed, m.c)
+                /\ passes' = {k \in passes : k > m.last}
+                \* 取消水位随 Attach 送达，但已取消的输入可能尚未处理
+                /\ confirmed' = IF passes' = {} THEN Max(confirmed, m.c) ELSE confirmed
                 /\ UNCHANGED <<pending, waiting, preedit, cancelSeq, dropped,
                                raw, doc, outq, osq, lastKey, keyCtx>>
         ELSE \* 原 session 已不存在：放弃旧 composition 且不重发输入。与 GiveUp 一致，回调中的按键一并决策
@@ -600,11 +613,11 @@ RecvAttached ==
                      /\ raw' = raw \cup Range(preedit) /\ UNCHANGED dropped
                 ELSE Abandon(pending \o hand)    \* 若原始输入已留在框中，禁止再透传 Enter 等控制键
              /\ waiting' = FALSE
-             /\ cancelSeq' = last /\ confirmed' = last
+             /\ cancelSeq' = last /\ confirmed' = last /\ passes' = {}
              \* 放弃旧 session 的输入后，在发起 Probe 之前必须先让新 session 获知最新取消水位。
              /\ IF "SkipFreshSync" \in Bugs THEN UNCHANGED c2s
                 ELSE c2s' = [c2s EXCEPT ![conn] = @ \o Sync(last, applied)]
-  /\ UNCHANGED <<kind, aim, typed, ctx, muted, swallowed, refusals, passes, applied,
+  /\ UNCHANGED <<kind, aim, typed, ctx, muted, swallowed, refusals, applied,
                  bypass, conn, opened, srv, extra, count>>
 
 RecvSynced ==
@@ -630,7 +643,7 @@ RecvUpdate ==
      /\ passes' = {k \in passes : k > m.k}
      /\ IF ~valid
         THEN UNCHANGED <<pending, waiting, preedit, swallowed, applied, doc, outq, cand>>
-        ELSE /\ applied' = m.k /\ cand' = m.d
+        ELSE /\ applied' = m.k /\ cand' = IF m.comp = <<>> THEN 0 ELSE m.d
              /\ preedit' = m.comp
              /\ pending' = SelectSeq(pending, LAMBDA k : k # m.k)
              /\ waiting' = FALSE
@@ -721,7 +734,7 @@ SrvInput(n) ==
                        commit |-> r.commit, comp |-> r.comp, m |-> r.m,
                        d |-> sCand']
              IN \* 按键释放等未改变候选列表的输入不更新候选版本号，否则用户随后的鼠标点击会被误判过期
-                /\ sCand' = IF "M" \notin Kinds THEN 0
+                /\ sCand' = IF "M" \notin Kinds THEN IF r.comp = <<>> THEN 0 ELSE 1
                             ELSE IF kind[i.k] \in {"E", "D", "U"} /\ r.comp = base
                             THEN sCand ELSE i.k
                 /\ eheld' = CASE kind[i.k] = "D" /\ i.k > i.c -> i.k
@@ -766,7 +779,7 @@ Crash ==
   /\ outbox' = <<>> /\ smode' \in AnyMode /\ ran' = 0
   /\ sCand' = 0 /\ sCancel' = 0 /\ eheld' = 0
   /\ c2s' = [n \in 1..MaxConn |-> <<>>] /\ s2c' = <<>>
-  /\ phase' = "down" /\ passes' = {} /\ opened' = FALSE
+  /\ phase' = "down" /\ opened' = FALSE /\ passes' = IF Resumable THEN passes ELSE {}
   /\ UNCHANGED <<env, text, applied, cancelSeq, confirmed, bypass, conn, sid,
                  mode, extra, expires, injected>>
 
@@ -973,6 +986,14 @@ AcksInOrder ==
 
 \* 引擎幂等有序：同一 session 内每个输入最多处理一次且严格按序，避免污染词频学习。
 EngineOnce == [][srvSid' = srvSid /\ ran' = ran + 1 => sLast' > sLast]_vars
+
+\* 顺序保持：同一 session 内，已取消的输入须等引擎处理后才能停止追踪（含断线重连），避免遗漏其中的模式切换。
+CancelledKept == [][sid # 0 /\ sid' = sid /\ srvSid = sid =>
+  \A k \in (passes \cup Range(pending)) \ (passes' \cup Range(pending')) : k <= sLast]_vars
+
+\* 引擎不得越过 TIP 仍在追踪的较早输入。进入 bypass 后未发送的输入不受追踪，其 seq 空缺属正常情况。
+NoSkip == [][srvSid' = srvSid /\ sid = srvSid /\ ran' = ran + 1 =>
+  ~\E k \in passes \cup Range(pending) : sLast < k /\ k < sLast']_vars
 
 \* 模式继承与同步：新建 session 沿用本地已知模式，全局共享模式则以 Attached 返回值为准。
 ModeSurvives == [][sid # 0 /\ sid' # sid =>

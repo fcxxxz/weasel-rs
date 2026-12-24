@@ -18,7 +18,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from spec.tsf import tlc  # noqa: E402
-from spec.tsf.tsf_cases import CASES, classify  # noqa: E402
+from spec.tsf.tsf_cases import CASES, LIVENESS, classify  # noqa: E402
 
 
 def run(case, root, timeout):
@@ -33,6 +33,8 @@ def run(case, root, timeout):
         return False, "超时"
     if case.expected == "Deadlock":
         ok = code == 11 and "Error: Deadlock reached." in output
+    elif case.expected in LIVENESS:
+        ok = code == 13 and "Error: Temporal properties were violated." in output
     elif case.expected:
         ok = code in (12, 13) and re.search(
             rf"Error: (?:Invariant|Action property) {case.expected} is violated", output)

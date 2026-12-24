@@ -5,6 +5,7 @@ use crate::{
     bindings::Windows::Win32::*,
     state::{Mailbox, Owner},
     theme_api::{ThemeBackend, ThemeFactory, UiMode},
+    watchdog::Progress,
 };
 use std::{
     sync::{Arc, Mutex, OnceLock, mpsc},
@@ -19,6 +20,7 @@ use weasel_common::{
 const WM_RENDERER_UPDATE: u32 = WM_APP as u32 + 10;
 const WM_RENDERER_QUIT: u32 = WM_APP as u32 + 11;
 const WM_RENDERER_THEME: u32 = WM_APP as u32 + 12;
+const WM_RENDERER_PROBE: u32 = WM_APP as u32 + 13;
 
 /// 加载首选主题及 ten 回退主题的可用工厂。
 ///
@@ -110,6 +112,8 @@ pub struct UiHandle {
     pub theme: &'static str,
     /// 向该实例的 UI 线程发送命令的共享句柄。
     commands: UiCommandSender,
+    /// UI 线程消息循环进度，供 watchdog 检查。
+    pub progress: Progress,
     /// 主题产生的事件；队列容量固定，拥塞时主题动作可能被丢弃。
     pub events: tokio::sync::mpsc::Receiver<(Owner, RendererEvent)>,
     /// UI 工作线程结束时发送的结果。
@@ -264,6 +268,8 @@ impl UiHandle {
         let config = config.to_owned();
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let receiver = mailbox.clone();
+        let progress = Progress::default();
+        let tracked = progress.clone();
         let (event_sender, events) = tokio::sync::mpsc::channel(32);
         let (finished_sender, finished) = tokio::sync::oneshot::channel();
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
@@ -283,6 +289,7 @@ impl UiHandle {
                             sender: event_sender,
                         },
                         &ready_sender,
+                        &tracked,
                     )
                 }))
                 .unwrap_or_else(|_| Err("UI worker panicked".to_owned()));
@@ -317,6 +324,7 @@ impl UiHandle {
             theme: registration.name(),
             capabilities: registration.capabilities(),
             commands: UiCommandSender { mailbox, thread_id },
+            progress,
             events,
             finished,
             thread: Some(worker),
@@ -401,6 +409,13 @@ impl UiCommandSender {
             }
         }
         Ok(())
+    }
+
+    /// 向 UI 线程投递 watchdog 探测消息。
+    pub fn probe(&self) {
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_RENDERER_PROBE, WPARAM(0), LPARAM(0));
+        }
     }
 
     /// 检查给定所有者是否仍是邮箱中的活动所有者。
@@ -636,6 +651,7 @@ fn run_ui(
     mailbox: Arc<Mutex<Mailbox>>,
     events: EventSender,
     ready: &mpsc::SyncSender<Result<u32, String>>,
+    progress: &Progress,
 ) -> Result<(), String> {
     unsafe {
         let _apartment = WinRtApartment::initialize_sta().map_err(|e| e.to_string())?;
@@ -709,11 +725,15 @@ fn run_ui(
                 break;
             }
             let status = GetMessageW(&mut message, None, 0, 0).0;
+            progress.advance();
             if status == -1 {
                 return Err("GetMessageW failed".into());
             }
             if status == 0 || is_thread_message(&message, WM_RENDERER_QUIT) {
                 break;
+            }
+            if is_thread_message(&message, WM_RENDERER_PROBE) {
+                continue;
             }
             // Release the transport lock before entering any toolkit/COM call.
             let pending = mailbox
@@ -833,6 +853,57 @@ mod tests {
     }
     fn candidates() -> [&'static dyn ThemeFactory; 2] {
         [&FakeFactory("eleven"), &FakeFactory("ten")]
+    }
+
+    struct IdleTheme;
+    impl ThemeBackend for IdleTheme {
+        fn render(
+            &mut self,
+            _: &crate::theme_api::CandidateView,
+            _: &crate::theme_api::EventSink,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn hide(&mut self) {}
+        fn refresh_appearance(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    impl ThemeFactory for IdleTheme {
+        fn name(&self) -> &'static str {
+            "ten"
+        }
+        fn capabilities(&self) -> crate::theme_api::ThemeCapabilities {
+            crate::theme_api::ThemeCapabilities::CANDIDATES_ONLY
+        }
+        fn create(
+            &self,
+            _: UiMode,
+            _: &weasel_common::settings::ConfigSnapshot,
+        ) -> crate::theme_api::ThemeCreation {
+            crate::theme_api::ThemeCreation::from(Ok(Box::new(IdleTheme) as Box<dyn ThemeBackend>))
+        }
+    }
+
+    #[test]
+    fn an_idle_message_loop_answers_probes() {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let settings = weasel_common::settings::ConfigSnapshot::new(
+            serde_json::from_str(include_str!("../../weasel.json")).unwrap(),
+        );
+        let Ok(mut ui) = UiHandle::start_attempt(&IdleTheme, UiMode::Live, &settings) else {
+            panic!("UI 线程未能启动");
+        };
+        for _ in 0..3 {
+            let before = ui.progress.count();
+            ui.command_sender().probe();
+            let start = Instant::now();
+            while ui.progress.count() == before {
+                assert!(start.elapsed() < LIMIT);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        ui.close().unwrap();
     }
 
     #[test]

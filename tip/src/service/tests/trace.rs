@@ -2,11 +2,18 @@
 //!
 //! 用于检查 `TsfCallbacks` 权限约束（在 TSF 拒绝请求前记录 `RequestEditSession` 参数，并在 `DoEditSession` 入口核对实际授锁权限），
 //! 以及记录 `TsfLayout` 首个发布的锚点纵坐标。
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use windows_core::{GUID, Result};
 
 use crate::bindings::{TF_ES_ASYNC, TF_ES_READWRITE};
 
+type OnCompartmentRead = Rc<dyn Fn(&GUID) -> Result<()>>;
+
 thread_local! {
+    /// 读取 compartment 前执行，用于模拟宿主重入；返回错误时模拟读取失败。
+    pub static ON_COMPARTMENT_READ: RefCell<Option<OnCompartmentRead>> = const { RefCell::new(None) };
     /// 最近一次进入 DoEditSession 的正文写请求所携带的 visit。
     pub static WRITE_VISIT: Cell<Option<u64>> = const { Cell::new(None) };
     pub static WRITE_CALLBACKS: Cell<usize> = const { Cell::new(0) };
@@ -58,6 +65,11 @@ pub fn write_granted() {
     if READ_ONLY.get() {
         VIOLATION.set(Some("NoUpgrade"));
     }
+}
+
+pub fn read_compartment(guid: &GUID) -> Result<()> {
+    let action = ON_COMPARTMENT_READ.with_borrow(Clone::clone);
+    action.map_or(Ok(()), |action| action(guid))
 }
 
 /// 取出并清空当前线程记录的回调权限违规项。

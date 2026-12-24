@@ -68,6 +68,7 @@ fn main() {
             "Windows.Win32.SetTimer",
             "Windows.Win32.USER_TIMER_MINIMUM",
             "Windows.Win32.KillTimer",
+            "Windows.Win32.WM_CLOSE",
             "Windows.Win32.WM_TIMER",
             "Windows.Win32.OutputDebugStringW",
             "Windows.Win32.WaitForSingleObject",

@@ -7,7 +7,7 @@ mod activity;
 pub use activity::{RequestLease, RetireCandidate};
 pub mod client;
 pub(crate) mod codec;
-mod limits;
+pub(crate) mod limits;
 pub mod server;
 
 pub use client::RpcClient;

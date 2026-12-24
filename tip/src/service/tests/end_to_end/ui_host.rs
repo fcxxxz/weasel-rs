@@ -6,20 +6,21 @@ use windows_core::{BOOL, ComObject, Interface, Result, implement};
 
 use crate::bindings::*;
 
-#[implement(ITfUIElementSink)]
+#[implement(ITfUIElementSink, Agile = false)]
 struct Sink {
     lifecycle: super::Lifecycle<u32>,
     updates: Cell<usize>,
     element: Cell<Option<u32>>,
-    /// 下次 `BeginUIElement` 时停用该 TIP，用于模拟宿主重入。
-    deactivates: Cell<Option<ITfTextInputProcessor>>,
+    /// 下次 `BeginUIElement` 时执行，用于模拟宿主重入。
+    on_begin: Cell<Option<Box<dyn FnOnce()>>>,
+    on_end: Cell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl ITfUIElementSink_Impl for Sink_Impl {
     fn BeginUIElement(&self, id: u32, show: *mut BOOL) -> Result<()> {
         self.lifecycle.begin(id);
-        if let Some(processor) = self.deactivates.take() {
-            unsafe { processor.Deactivate() }.ok()?;
+        if let Some(reenter) = self.on_begin.take() {
+            reenter();
         }
         unsafe { *show = false.into() };
         Ok(())
@@ -36,6 +37,9 @@ impl ITfUIElementSink_Impl for Sink_Impl {
     fn EndUIElement(&self, id: u32) -> Result<()> {
         self.lifecycle.end(id);
         self.element.set(None);
+        if let Some(reenter) = self.on_end.take() {
+            reenter();
+        }
         Ok(())
     }
 }
@@ -52,7 +56,8 @@ impl UiHost {
             lifecycle: super::Lifecycle::default(),
             updates: Cell::default(),
             element: Cell::new(None),
-            deactivates: Cell::new(None),
+            on_begin: Cell::new(None),
+            on_end: Cell::new(None),
         });
         let source: ITfSource = thread_mgr.cast().unwrap();
         let interface: ITfUIElementSink = sink.to_interface();
@@ -64,7 +69,7 @@ impl UiHost {
         }
     }
 
-    fn list(&self) -> Option<ITfCandidateListUIElement> {
+    pub fn list(&self) -> Option<ITfCandidateListUIElement> {
         let element = unsafe { self.manager.GetUIElement(self.sink.element.get()?) };
         Some(element.unwrap().cast().unwrap())
     }
@@ -104,8 +109,12 @@ impl UiHost {
         unsafe { self.list().unwrap().Show(is_shown) }.unwrap();
     }
 
-    pub fn deactivate_on_begin(&self, processor: ITfTextInputProcessor) {
-        self.sink.deactivates.set(Some(processor));
+    pub fn on_next_begin(&self, reenter: impl FnOnce() + 'static) {
+        self.sink.on_begin.set(Some(Box::new(reenter)));
+    }
+
+    pub fn on_next_end(&self, reenter: impl FnOnce() + 'static) {
+        self.sink.on_end.set(Some(Box::new(reenter)));
     }
 }
 

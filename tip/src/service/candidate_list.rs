@@ -16,15 +16,43 @@ pub(super) struct Published {
     /// `BeginUIElement` 返回的 UIElement ID。
     id: u32,
     list: ComObject<CandidateList>,
+    failed_ends: u32,
 }
 
-#[implement(ITfCandidateListUIElement)]
+impl Published {
+    /// 标记列表失效。
+    pub(super) fn expire(&self) {
+        self.list.is_ending.store(true, Ordering::Release);
+    }
+
+    fn end(&self, manager: &ITfUIElementMgr) -> Result<()> {
+        self.expire();
+        unsafe { manager.EndUIElement(self.id) }.ok()
+    }
+}
+
+const MAX_FAILED_ENDS: u32 = 8;
+/// `UpdateUIElement` 最大重试次数（不含递归调用导致的失败）。
+const MAX_UPDATES: u32 = 8;
+
+#[implement(
+    ITfCandidateListUIElement,
+    windows_core::imp::IWeakReferenceSource,
+    Agile = false
+)]
 struct CandidateList {
     state: Arc<ContextState>,
     page: Mutex<CandidatePage>,
     is_shown: AtomicBool,
+    /// 待通知 `UpdateUIElement` 的剩余重试次数，0 表示无待通知。
+    updates_left: AtomicU32,
+    /// 已失效，忽略宿主后续的 `Show` 调用。
+    is_ending: AtomicBool,
+    _permit: edit_session::Permit,
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(CandidateList_Impl);
 
 impl CandidateList {
     fn page(&self) -> Result<std::sync::MutexGuard<'_, CandidatePage>> {
@@ -35,7 +63,14 @@ impl CandidateList {
 
     /// 按宿主的决定控制候选窗显隐；要求隐藏时通知 `Session` 不再显示外部候选窗。
     fn set_shown(&self, is_shown: bool) -> Result<()> {
-        self.is_shown.store(is_shown, Ordering::Release);
+        let was_shown = self.is_shown.swap(is_shown, Ordering::AcqRel);
+        if was_shown && !is_shown {
+            // 宿主改为自行绘制后，从下一次 `UpdateUIElement` 开始读取候选
+            self.updates_left.store(MAX_UPDATES, Ordering::Release);
+        }
+        if self.is_ending.load(Ordering::Acquire) {
+            return Ok(());
+        }
         self.state
             .session
             .try_lock()
@@ -129,40 +164,80 @@ impl ITfCandidateListUIElement_Impl for CandidateList_Impl {
     }
 }
 
+enum Registered {
+    Asked,
+    Postponed,
+    /// 宿主不支持 UIElement 或 `BeginUIElement` 失败，此时仍显示候选窗。
+    Unsupported,
+}
+
 impl TextService {
     /// 将当前页候选同步到 TSF UIElement，按需创建、更新或结束。
     pub(super) fn publish_candidates(&self) -> Result<()> {
+        let _ = self.end_lists();
+        let result = self.sync_candidates();
+        let is_unsupported = matches!(result, Ok(Registered::Unsupported));
+        // `set_shown` 可能因 Session 正被占用而失败，每次同步时都按列表的实际状态补上
+        let is_shown = self
+            .lock(&self.registration)?
+            .candidate_list
+            .as_ref()
+            .map(|published| published.list.is_shown.load(Ordering::Acquire));
+        let mut session = self.lock(&self.session)?;
+        // 尚未通过 `BeginUIElement` 征得宿主同意时先隐藏，由 Server 把外置 preedit 改为写入文档
+        let is_allowed = is_shown.unwrap_or(is_unsupported || session.candidates().is_none());
+        session.hide_candidates(!is_allowed);
+        result.map(|_| ())
+    }
+
+    fn sync_candidates(&self) -> Result<Registered> {
         let page = self.lock(&self.session)?.candidates().cloned();
         let next = page.zip(self.focused_state()?);
         let current = self
-            .lock(&self.candidate_list)?
+            .lock(&self.registration)?
+            .candidate_list
             .as_ref()
             .map(|published| (published.id, published.list.clone()));
         match (current, next) {
-            (None, None) => Ok(()),
+            (None, None) => Ok(Registered::Asked),
             (Some((id, list)), Some((page, state))) if list.state.id == state.id => {
-                if std::mem::replace(&mut *list.page()?, page.clone()) != page
-                    && let Some(manager) = self.ui_elements()?
-                {
-                    let _ = unsafe { manager.UpdateUIElement(id) };
+                let is_changed = std::mem::replace(&mut *list.page()?, page.clone()) != page;
+                if is_changed {
+                    list.updates_left.store(MAX_UPDATES, Ordering::Release);
                 }
-                Ok(())
+                self.update_list(id, &list)?;
+                Ok(Registered::Asked)
             }
             (_, next) => {
                 self.withdraw_candidates()?;
-                next.map_or(Ok(()), |(page, state)| self.begin_candidates(page, state))
+                next.map_or(Ok(Registered::Asked), |(page, state)| {
+                    self.begin_candidates(page, state)
+                })
             }
         }
     }
 
-    fn begin_candidates(&self, page: CandidatePage, state: Arc<ContextState>) -> Result<()> {
+    fn begin_candidates(
+        &self,
+        page: CandidatePage,
+        state: Arc<ContextState>,
+    ) -> Result<Registered> {
         let Some(manager) = self.ui_elements()? else {
-            return Ok(());
+            return Ok(Registered::Unsupported);
+        };
+        let visit = state.visit.load(Ordering::Acquire);
+        let Some(permit) =
+            edit_session::Permit::acquire(&self.live_sessions, edit_session::Purpose::Auxiliary)
+        else {
+            return Ok(Registered::Postponed);
         };
         let list = ComObject::new(CandidateList {
-            state,
+            state: state.clone(),
             page: Mutex::new(page),
             is_shown: AtomicBool::new(true),
+            updates_left: AtomicU32::new(0),
+            is_ending: AtomicBool::new(false),
+            _permit: permit,
             _module: ModuleLease::new(),
         });
         let element: ITfUIElement = list.to_interface::<ITfCandidateListUIElement>().cast()?;
@@ -171,40 +246,125 @@ impl TextService {
         let mut id = 0;
         let begun = unsafe { manager.BeginUIElement(&element, &mut is_shown, &mut id) };
         if let Err(error) = begun.ok() {
+            list.is_ending.store(true, Ordering::Release);
+            // 递归调用时返回 `E_UNEXPECTED`，宿主仍支持 UIElement，稍后重试
+            let is_recursive = error.code() == bindings::E_UNEXPECTED;
             crate::rpc_diagnostics::report("candidate-list-begin", None, error);
-            return Ok(());
+            if is_recursive {
+                self.faulted.request_maintenance();
+                return Ok(Registered::Postponed);
+            }
+            return Ok(Registered::Unsupported);
         }
-        // 宿主可能在 `BeginUIElement` 期间重入 `Deactivate` 或再次触发本流程
-        if !self.activated.load(Ordering::Acquire)
-            || self.generation.load(Ordering::Acquire) != generation
-            || self.lock(&self.candidate_list)?.is_some()
+        // 先保存 ID 再做其余检查，防止重入或后续失败导致无法 `EndUIElement`
+        let is_current = self.activated.load(Ordering::Acquire)
+            && state.is_same_visit(visit)
+            && self.is_focused(&state).unwrap_or(false);
+        // 重入期间候选可能已更新
+        let latest = self
+            .lock(&self.session)
+            .ok()
+            .and_then(|session| session.candidates().cloned());
+        let mut published = Some(Published {
+            id,
+            list: list.clone(),
+            failed_ends: 0,
+        });
+        if is_current
+            && let Some(latest) = latest
+            && let Ok(mut page) = list.page()
+            && let Ok(mut registration) = self.registered(generation)
+            && registration.candidate_list.is_none()
         {
-            let _ = unsafe { manager.EndUIElement(id) };
+            *page = latest;
+            registration.candidate_list = published.take();
+        }
+        if let Some(published) = published {
+            self.end_list(published, &manager, generation);
+            return Ok(Registered::Postponed);
+        }
+        let _ = list.set_shown(is_shown.as_bool());
+        self.update_list(id, &list)?;
+        Ok(Registered::Asked)
+    }
+
+    /// 通知宿主更新候选列表；失败时留待后续重试。
+    fn update_list(&self, id: u32, list: &CandidateList) -> Result<()> {
+        if list.updates_left.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
-        list.set_shown(is_shown.as_bool())?;
-        *self.lock(&self.candidate_list)? = Some(Published { id, list });
-        if !is_shown.as_bool() {
-            // TSF 要求 `pbShow` 为 `FALSE` 时随即调用 `UpdateUIElement`，宿主据此首次读取候选
-            let _ = unsafe { manager.UpdateUIElement(id) };
+        let Some(manager) = self.ui_elements()? else {
+            return Ok(());
+        };
+        // 先清零再调用，避免覆盖重入产生的新通知
+        let left = list.updates_left.swap(0, Ordering::AcqRel);
+        if left == 0 {
+            return Ok(());
+        }
+        let Err(error) = unsafe { manager.UpdateUIElement(id) }.ok() else {
+            return Ok(());
+        };
+        let is_recursive = error.code() == bindings::E_UNEXPECTED;
+        crate::rpc_diagnostics::report("candidate-list-update", None, error);
+        let left = if is_recursive { left } else { left - 1 };
+        if left > 0 && !list.is_ending.load(Ordering::Acquire) {
+            list.updates_left.fetch_max(left, Ordering::AcqRel);
+            self.faulted.request_maintenance();
         }
         Ok(())
     }
 
-    /// 结束当前 UIElement 候选列表，并恢复由 Renderer 显示候选窗。
-    pub(super) fn withdraw_candidates(&self) -> Result<()> {
-        let published = self.lock(&self.candidate_list)?.take();
-        let Some(Published { id, list }) = published else {
-            return Ok(());
-        };
-        if let Some(manager) = self.ui_elements()? {
-            let _ = unsafe { manager.EndUIElement(id) };
+    fn withdraw_candidates(&self) -> Result<()> {
+        {
+            let mut registration = self.lock(&self.registration)?;
+            if let Some(published) = registration.candidate_list.take() {
+                published.expire();
+                registration.ending_lists.push_back(published);
+            }
         }
-        list.set_shown(true)
+        self.end_lists()
+    }
+
+    /// 结束不再使用的候选列表；宿主拒绝时保留 ID 留待重试。
+    fn end_lists(&self) -> Result<()> {
+        let count = self.lock(&self.registration)?.ending_lists.len();
+        for _ in 0..count {
+            // 每次重取 manager，防止上一次调用触发 `Deactivate` 后仍持有旧引用
+            let Some(manager) = self.ui_elements()? else {
+                return Ok(());
+            };
+            let generation = self.generation.load(Ordering::Acquire);
+            let Some(published) = self.lock(&self.registration)?.ending_lists.pop_front() else {
+                return Ok(());
+            };
+            self.end_list(published, &manager, generation);
+        }
+        Ok(())
+    }
+
+    fn end_list(&self, mut published: Published, manager: &ITfUIElementMgr, generation: u64) {
+        let Err(error) = published.end(manager) else {
+            return;
+        };
+        crate::rpc_diagnostics::report("candidate-list-end", None, error);
+        published.failed_ends += 1;
+        // 重入 `Deactivate` 后旧 ID 失效
+        if published.failed_ends < MAX_FAILED_ENDS
+            && self.activated.load(Ordering::Acquire)
+            && let Ok(mut registration) = self.registered(generation)
+        {
+            registration.ending_lists.push_back(published);
+            self.faulted.request_maintenance();
+        }
+    }
+
+    /// 停用时直接结束候选列表，不重试。
+    pub(super) fn end_candidates(manager: &ITfThreadMgr, published: &Published) -> Result<()> {
+        published.end(&manager.cast()?)
     }
 
     fn ui_elements(&self) -> Result<Option<ITfUIElementMgr>> {
-        let manager = self.lock(&self.thread_mgr)?.clone();
+        let manager = self.thread_manager()?;
         Ok(manager.and_then(|manager| manager.cast().ok()))
     }
 }

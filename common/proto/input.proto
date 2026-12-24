@@ -130,8 +130,8 @@ message Key {
   bool is_private = 4;
 }
 
-// 显式切换中英文模式。协议层与普通按键一样处理，已取消的请求不再补发。
-// 若宿主的 compartment 仍要求切换，TIP 可用新的 seq 发起另一条 SetMode。
+// 显式切换中英文模式。取消后仍按 seq 顺序执行，恢复原 session 时按原 seq 补发未处理请求；
+// 更换 session 后不再补发，由 TIP 按宿主 compartment 需要以新 seq 重发。
 message SetMode {
   bool ascii_mode = 1;
 }

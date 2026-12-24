@@ -1,5 +1,7 @@
 //! 验证在任意引擎延迟、断线、重启和宿主拒绝编辑等故障下，按键顺序始终保持正确，且每个按键都能在时限内落定。
 
+use std::iter;
+
 use std::time::Duration;
 
 use proptest::prelude::*;
@@ -177,6 +179,7 @@ proptest! {
         steps in prop::collection::vec(user_step(), 0..20),
         damage in prop::sample::select(vec![
             Damage::Phase,
+            Damage::LostPreedit,
             Damage::LostView,
             Damage::ExtraView,
             Damage::Mode,
@@ -189,6 +192,28 @@ proptest! {
             .flat_map(|key| [key, Step::Deliver { writable: true, handled: 1 }])
             .collect();
         Desk::new().run_damaged(&[connect, steps].concat(), damage, &typed)?;
+    }
+
+    /// preedit 丢失后切换输入框，旧内容不得进入新输入框。
+    #[test]
+    fn a_lost_preedit_does_not_reach_the_next_document(
+        composed in 1..4usize,
+        meanwhile in prop::collection::vec(key(), 1..4),
+    ) {
+        let press = |key| {
+            let deliver = Step::Deliver { writable: true, handled: 1 };
+            [key, deliver, Step::Release, deliver]
+        };
+        let letter = Step::Type { kind: KeyKind::Letter, fate: Fate::Compose };
+        let steps = iter::once(Step::Connect)
+            .chain(iter::repeat_n(letter, composed).flat_map(press));
+        let typed = iter::once(Step::Blur { writable: true })
+            .chain(meanwhile.into_iter().flat_map(press));
+        Desk::new().run_damaged(
+            &steps.collect::<Vec<_>>(),
+            Damage::LostPreedit,
+            &typed.collect::<Vec<_>>(),
+        )?;
     }
 
     #[test]
@@ -245,6 +270,32 @@ fn enter_waiting_for_the_engine_is_not_sent_after_refusal() -> Result<(), TestCa
         deliver(0),
     ])?;
     prop_assert_eq!(delivered, [2], "NoSendAfterRefusal");
+    Ok(())
+}
+
+/// 英文模式下 Server 停止响应，等待超时的按键不影响后续按键直通。
+#[test]
+fn english_keys_reach_the_host_while_the_server_hangs() -> Result<(), TestCaseError> {
+    let press = |kind| {
+        let deliver = Step::Deliver {
+            writable: true,
+            handled: 0,
+        };
+        let fate = Fate::Refuse;
+        [Step::Type { kind, fate }, deliver]
+    };
+    let start = [
+        Step::Connect,
+        Step::ServerHandles,
+        Step::TipReceives,
+        Step::SetMode { english: true },
+        Step::ServerHandles,
+        Step::ServerHandles,
+        Step::TipReceives,
+    ];
+    let typed = [KeyKind::Letter, KeyKind::Letter, KeyKind::Pick].map(press);
+    let typed = Desk::new().run_natively(&[&start[..], &typed.concat()].concat())?;
+    prop_assert_eq!(typed, [0, 1, 2], "UsableTakesLetter");
     Ok(())
 }
 

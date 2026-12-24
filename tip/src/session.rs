@@ -16,7 +16,7 @@ use weasel_common::input::{
     proto::{CandidatePage, ClientFrame, Layout, Policy, RendererPreedit},
 };
 use weasel_ipc_core::{
-    keyboard::{self, Edit, Keyboard, Reply, Verdict},
+    keyboard::{self, Batch, Edit, Key as _, KeyKind, Keyboard, Reply, Tick, Verdict},
     message::{Outcome, Seq, Snapshot, ToTip, Update},
 };
 
@@ -145,7 +145,11 @@ pub(crate) struct Session {
     unavailable: bool,
     policy: Policy,
     requests: Requests,
-    /// 宿主要求切换到的模式及其请求序号；`None` 序号表示尚未成功排队。Server 处理完后清除。
+    /// 正在 `OnKeyDown` 回调中、尚未交给 [`Keyboard`] 的按键。
+    ///
+    /// 回调期间宿主可能重入并触发超时或重建会话，此时必须一并处理它，见 [`Self::with_hand`]。
+    hand: Option<Key>,
+    /// 用户或宿主最后要求切换到的模式及其请求序号；`None` 序号表示尚未成功排队。Server 处理完后清除。
     mode_request: Option<(Mode, Option<Seq>)>,
     /// 最近一次 Update 附带的当前页候选，仅在 composition 期间有效。
     candidates: CandidatePage,
@@ -171,6 +175,7 @@ impl Session {
             unavailable: false,
             policy: Policy::default(),
             requests: Requests::default(),
+            hand: None,
             mode_request: None,
             candidates: CandidatePage::default(),
             hides_candidates: false,
@@ -199,9 +204,21 @@ impl Session {
         self.keyboard.mode().copied()
     }
 
-    /// 判断宿主要求的模式切换是否仍未完成。
+    /// 判断用户或宿主要求的模式切换是否仍未完成。
     pub fn is_switching_mode(&self) -> bool {
         self.mode_request.is_some()
+    }
+
+    /// 已发出的输入全部处理后的模式；其中若有 Shift 等可能切换模式的按键，
+    /// 或临时英文模式可能随组字结束，则结果未知，返回 `None`。
+    pub fn target_mode(&self) -> Option<Mode> {
+        match self.mode_request {
+            Some((mode, seq)) => {
+                let last = self.keyboard.last_switch();
+                seq.is_none_or(|seq| seq >= last).then_some(mode)
+            }
+            None => self.mode().filter(|_| self.keyboard.is_mode_settled()),
+        }
     }
 
     /// 判断当前是否处于稳定态：既没有在途等待处理的按键，也没有尚未写入宿主的编辑内容。
@@ -247,20 +264,24 @@ impl Session {
         &self.keyboard
     }
 
+    #[cfg(test)]
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
     /// 仅用于测试：模拟状态机误判连接已断开，但底层命名管道仍保持打开的场景。
     #[cfg(test)]
     pub fn forget_connection(&mut self) {
         self.keyboard.disconnected();
     }
 
-    pub fn is_output_overdue(&self) -> bool {
-        self.keyboard.is_output_overdue(self.now())
-    }
-
     // ------------------------------------------------------------ 收发
 
     /// 消费连接队列中已到达的事件，直到得出当前等待按键的处理结果（[`Verdict`]）或队列为空。
-    pub fn receive(&mut self, hand: &mut Option<Key>) -> Option<Verdict> {
+    /// 队列为空时检查连接，孤立或停滞则主动重连。
+    ///
+    /// 期间安全策略可能改变，因此须随后再确认输入框是否允许 Rime。
+    pub fn receive(&mut self) -> Option<Verdict> {
         while let Some(event) = self.link.try_next() {
             let verdict = match event {
                 Event::Connected => {
@@ -276,17 +297,22 @@ impl Session {
                     self.unavailable = true;
                     None
                 }
-                Event::Received(received) => self.accept(received, hand),
+                Event::Received(received) => self.accept(received),
             };
             self.send();
             if verdict.is_some() {
                 return verdict;
             }
         }
+        let now = self.now();
+        let is_orphaned = self.link.is_open() && self.keyboard.is_orphaned(now);
+        if is_orphaned || self.keyboard.is_stalled(now) {
+            self.replace_link();
+        }
         None
     }
 
-    fn accept(&mut self, received: FromServer, hand: &mut Option<Key>) -> Option<Verdict> {
+    fn accept(&mut self, received: FromServer) -> Option<Verdict> {
         let message = match received {
             FromServer::Attached {
                 session,
@@ -329,9 +355,22 @@ impl Session {
             }
             FromServer::Rejected(_) | FromServer::Unknown => return None,
         };
-        let verdict = self.keyboard.receive(message, self.now(), hand);
-        let applied = self.keyboard.applied();
-        self.mode_request.take_if(|(_, seq)| *seq == Some(applied));
+        if let ToTip::Attached { session, .. } = &message
+            && !self.keyboard.resumes(session)
+        {
+            self.lose_mode_request();
+        }
+        let reports_progress = matches!(
+            message,
+            ToTip::Attached { .. } | ToTip::Update(_) | ToTip::Synced(_)
+        );
+        let now = self.now();
+        let verdict = self.with_hand(false, |keyboard, hand| keyboard.receive(message, now, hand));
+        if reports_progress {
+            let keyboard = &self.keyboard;
+            self.mode_request
+                .take_if(|(_, seq)| seq.is_some_and(|seq| keyboard.is_input_settled(seq)));
+        }
         if self.keyboard.take_diverged() {
             self.replace_link();
         }
@@ -366,7 +405,7 @@ impl Session {
     }
 
     /// 将 [`Keyboard`] 状态机生成的待发协议消息全部推入发送队列，并在出现更早截止时间时唤醒更新窗口。
-    fn send(&mut self) {
+    pub fn send(&mut self) {
         while let Some(message) = self.keyboard.next_message(self.now()) {
             let sender = Sender {
                 tip: self.id,
@@ -405,6 +444,11 @@ impl Session {
             .then_some(&self.candidates)
     }
 
+    #[cfg(test)]
+    pub fn hides_candidates(&self) -> bool {
+        self.hides_candidates
+    }
+
     /// 切换是否隐藏外部候选窗，并在状态变化时重新上报布局以通知 Server。
     pub fn hide_candidates(&mut self, hides: bool) {
         if self.hides_candidates != hides {
@@ -438,20 +482,52 @@ impl Session {
 
     // ------------------------------------------------------------ 输入
 
-    /// 推进状态机时间逻辑（详见 [`Keyboard::tick`]），并在检测到孤立或停滞连接时主动触发重连。
-    pub fn tick(&mut self, hand: &mut Option<Key>) {
+    /// 推进状态机时间逻辑（详见 [`Keyboard::tick`]）。
+    ///
+    /// 返回 [`Tick::NeedsWrite`] 时，调用方须请求宿主同步写入一次，再以其中的 [`Batch`] 重新调用。
+    /// `is_admitted` 含义见 [`Self::with_hand`]。
+    ///
+    /// 不在此发送消息：发送失败会重置安全策略，使先前对输入框的判断失效。调用方须随后调用
+    /// [`Self::key_down`] 或 [`Self::send`]。
+    pub fn tick(&mut self, is_admitted: bool, tried: Option<Batch>) -> Tick {
         let now = self.now();
-        let is_orphaned = self.link.is_open() && self.keyboard.is_orphaned(now);
-        if is_orphaned || self.keyboard.is_stalled(now) {
-            self.replace_link();
-        }
-        self.keyboard.tick(self.now(), hand);
+        let tick = self.with_hand(is_admitted, |keyboard, hand| {
+            keyboard.tick(now, hand, tried)
+        });
         self.renew_mode_request();
-        self.send();
+        tick
     }
 
-    pub fn key_down(&mut self, key: Key) -> Verdict {
-        let verdict = self.keyboard.key_down(key, self.now());
+    /// 推进状态机，并允许它接管回调中的按键。
+    ///
+    /// `is_admitted` 为 `false` 时宿主仍可能拒绝 Rime，字母须留待放行，仅控制键和选词键可被接管。
+    fn with_hand<Answer>(
+        &mut self,
+        is_admitted: bool,
+        advance: impl FnOnce(&mut Keyboard<Host>, &mut Option<Key>) -> Answer,
+    ) -> Answer {
+        let is_letter = |key: &Key| key.kind() == KeyKind::Letter;
+        if !is_admitted && self.hand.as_ref().is_some_and(is_letter) {
+            advance(&mut self.keyboard, &mut None)
+        } else {
+            advance(&mut self.keyboard, &mut self.hand)
+        }
+    }
+
+    /// 记录正在回调中的按键并返回之前的，回调结束时须恢复。
+    pub fn hold(&mut self, key: Option<Key>) -> Option<Key> {
+        std::mem::replace(&mut self.hand, key)
+    }
+
+    /// 回调中的按键是否仍待处理；状态机可能已在处理超时或消息时接管了它。
+    pub fn is_holding(&self) -> bool {
+        self.hand.is_some()
+    }
+
+    /// 将回调中的按键交给状态机；已被接管时返回 `None`。
+    pub fn key_down(&mut self, is_private: bool) -> Option<Verdict> {
+        let key = self.hand.take().map(|key| key.with_privacy(is_private));
+        let verdict = key.map(|key| self.keyboard.key_down(key, self.now()));
         self.send();
         verdict
     }
@@ -485,35 +561,34 @@ impl Session {
         self.send();
     }
 
-    /// 按用户的操作切换模式，取代宿主先前的要求。
+    /// 按用户或宿主的要求切换模式，取代先前尚未完成的要求，直到 Server 处理完成。
     pub fn set_mode(&mut self, mode: Mode) {
-        self.mode_request = None;
-        self.keyboard.event(Action::SetMode(mode), self.now());
-        self.send();
-    }
-
-    /// 按宿主的要求切换模式，直到 Server 处理完成。
-    pub fn request_mode(&mut self, mode: Mode) {
         self.mode_request = Some((mode, None));
         self.renew_mode_request();
         self.send();
     }
 
-    /// 放行按键或切换输入框会取消在途请求，宿主通过 compartment 指定的目标模式仍然有效。
-    /// 若仍需切换，在下一个按键前生成新的 `E` 事件（见 WeaselIpc），不复用已取消的 seq。
+    /// 新会话不会执行旧会话中的请求；首次连接时，仍在等待的请求则照常发出，只丢失已取消的。
+    fn lose_mode_request(&mut self) {
+        let is_first = !self.keyboard.has_session();
+        let keyboard = &self.keyboard;
+        if let Some((_, seq)) = &mut self.mode_request {
+            seq.take_if(|seq| !is_first || keyboard.is_input_settled(*seq));
+        }
+    }
+
+    /// 请求尚未发出，或因更换 session 等原因丢失时，生成新的 `E` 事件（见 WeaselIpc），不复用已取消的 seq。
+    ///
+    /// 其他已取消的请求仍会由 Server 按序执行（断线恢复后亦会补发），重发会覆盖用户随后按 Shift 的切换。
     fn renew_mode_request(&mut self) {
         let Some((mode, seq)) = self.mode_request else {
             return;
         };
-        if seq.is_some_and(|seq| !self.keyboard.is_void(seq)) {
+        if seq.is_some_and(|seq| !self.keyboard.is_input_settled(seq)) {
             return;
         }
-        self.mode_request = if seq.is_some() && self.mode() == Some(mode) {
-            None
-        } else {
-            let seq = self.keyboard.event(Action::SetMode(mode), self.now());
-            Some((mode, seq))
-        };
+        let seq = self.keyboard.event(Action::SetMode(mode), self.now());
+        self.mode_request = Some((mode, seq));
     }
 
     pub fn set_focused(&mut self, focused: bool) {

@@ -2,7 +2,7 @@
 //!
 //! 布局通知先合并为一个异步只读编辑会话；执行时重新读取当前组合和视图，
 //! 并在发出结果前复核它们没有变化，丢弃过期几何数据。
-use super::*;
+use super::{edit_session::Purpose, *};
 use crate::bindings::{
     GA_ROOT, GetAncestor, LogicalToPhysicalPointForPerMonitorDPI, POINT, TF_AE_START, TF_ES_ASYNC,
 };
@@ -61,55 +61,66 @@ pub(super) struct LayoutSchedule {
     has_point_anchor: bool,
     /// 用于区分先后排队的只读会话。
     serial: u64,
-    /// 待执行 ticket 及其用途。
-    pending: Option<(u64, LayoutPurpose)>,
+    /// 待执行 ticket 及其用途；由 edit session 持有，释放后 `Weak` 自动失效。
+    pending: Option<(Weak<u64>, LayoutPurpose)>,
     /// `GetTextExt` 暂时无布局时，等待下一次布局通知重试的提示。
     retry_indicator: Option<ModeIndicatorLayout>,
 }
+
+type Ticket = Arc<u64>;
+
 impl LayoutSchedule {
+    fn submit(&mut self, purpose: LayoutPurpose) -> Ticket {
+        self.serial = self.serial.wrapping_add(1);
+        let ticket = Arc::new(self.serial);
+        self.pending = Some((Arc::downgrade(&ticket), purpose));
+        ticket
+    }
+
+    fn pending(&mut self) -> Option<&mut LayoutPurpose> {
+        self.pending
+            .as_mut()
+            .filter(|(ticket, _)| ticket.strong_count() > 0)
+            .map(|(_, purpose)| purpose)
+    }
+
     /// 清除本次 composition 的点状锚点保留资格。
     pub(super) fn clear_point_anchor(&mut self) {
         self.has_point_anchor = false;
     }
     /// 组合布局优先；若提示查询尚未执行，则复用其 ticket 并改为组合用途。
-    fn request_composition(&mut self, visit: u64) -> Option<u64> {
+    fn request_composition(&mut self, visit: u64) -> Option<Ticket> {
         self.retry_indicator = None;
-        if let Some((_, purpose)) = &mut self.pending {
+        if let Some(purpose) = self.pending() {
             *purpose = LayoutPurpose::Composition { visit };
             return None;
         }
-        self.serial = self.serial.wrapping_add(1);
-        self.pending = Some((self.serial, LayoutPurpose::Composition { visit }));
-        Some(self.serial)
+        Some(self.submit(LayoutPurpose::Composition { visit }))
     }
 
     /// 新提示替换尚未执行或等待重试的旧提示；组合查询存在时不抢占它。
-    fn request_indicator(&mut self, indicator: ModeIndicatorLayout) -> Option<u64> {
+    fn request_indicator(&mut self, indicator: ModeIndicatorLayout) -> Option<Ticket> {
         self.retry_indicator = None;
-        if let Some((_, purpose)) = &mut self.pending {
+        if let Some(purpose) = self.pending() {
             if matches!(purpose, LayoutPurpose::Composition { .. }) {
                 return None;
             }
             *purpose = LayoutPurpose::ModeIndicator(indicator);
             return None;
         }
-        self.serial = self.serial.wrapping_add(1);
-        self.pending = Some((self.serial, LayoutPurpose::ModeIndicator(indicator)));
-        Some(self.serial)
+        Some(self.submit(LayoutPurpose::ModeIndicator(indicator)))
     }
 
     /// 仅由对应 ticket 取走最新用途，过期会话不能消费后续请求。
-    fn take(&mut self, ticket: u64) -> Option<LayoutPurpose> {
-        if self.pending.as_ref().is_some_and(|(id, _)| *id == ticket) {
-            self.pending.take().map(|(_, purpose)| purpose)
-        } else {
-            None
-        }
+    fn take(&mut self, ticket: &Ticket) -> Option<LayoutPurpose> {
+        self.pending
+            .take_if(|(pending, _)| ptr::eq(pending.as_ptr(), Arc::as_ptr(ticket)))
+            .map(|(_, purpose)| purpose)
     }
 
     /// 保存一次仅由下一次 TSF 布局通知唤醒的提示重试。
     fn retry_indicator(&mut self, indicator: ModeIndicatorLayout) {
-        if Instant::now() < indicator.expires_at && self.pending.is_none() {
+        if Instant::now() < indicator.expires_at && self.pending().is_none() {
             self.retry_indicator = Some(indicator);
         }
     }
@@ -148,11 +159,7 @@ impl TextService {
         let Some(ticket) = self.lock(&state.layout)?.request_composition(visit) else {
             return Ok(());
         };
-        let result = self.request_layout_probe(state, ticket);
-        if result.is_err() {
-            self.lock(&state.layout)?.take(ticket);
-        }
-        result
+        self.request_layout_probe(state, ticket, Purpose::Layout)
     }
 
     /// 为 Server 明确请求的模式提示安排一次插入点查询。
@@ -164,6 +171,7 @@ impl TextService {
         state: &Arc<ContextState>,
         request_id: u64,
     ) -> Result<()> {
+        let visit = state.visit.load(Ordering::Acquire);
         if !self.activated.load(Ordering::Acquire)
             || !state.alive.load(Ordering::Acquire)
             || self.faulted.load(Ordering::Acquire)
@@ -175,16 +183,14 @@ impl TextService {
             return Ok(());
         }
         let indicator = ModeIndicatorLayout {
-            visit: state.visit.load(Ordering::Acquire),
+            visit,
             request_id,
             expires_at: Instant::now() + MODE_INDICATOR_LAYOUT_LIFETIME,
         };
         let Some(ticket) = self.lock(&state.layout)?.request_indicator(indicator) else {
             return Ok(());
         };
-        if self.request_layout_probe(state, ticket).is_err() {
-            self.lock(&state.layout)?.take(ticket);
-        }
+        let _ = self.request_layout_probe(state, ticket, Purpose::Auxiliary);
         Ok(())
     }
 
@@ -203,24 +209,33 @@ impl TextService {
         else {
             return Ok(());
         };
-        if self.request_layout_probe(state, ticket).is_err() {
-            let mut layout = self.lock(&state.layout)?;
-            layout.take(ticket);
-            layout.retry_indicator(indicator);
+        if self
+            .request_layout_probe(state, ticket, Purpose::Auxiliary)
+            .is_err()
+        {
+            self.lock(&state.layout)?.retry_indicator(indicator);
         }
         Ok(())
     }
 
-    /// 将已登记 ticket 提交给 TSF 的异步只读编辑会话。
-    fn request_layout_probe(&self, state: &Arc<ContextState>, ticket: u64) -> Result<()> {
-        let Some(tid) = *self.lock(&self.keystroke_client_id)? else {
+    /// 将已登记 ticket 提交给 TSF 的异步只读编辑会话；失败时撤销该 ticket。
+    fn request_layout_probe(
+        &self,
+        state: &Arc<ContextState>,
+        ticket: Ticket,
+        purpose: Purpose,
+    ) -> Result<()> {
+        let Some(tid) = self.client_id()? else {
             return Err(Error::from_hresult(boundary::E_FAIL));
         };
+        let permit = edit_session::Permit::acquire(&self.live_sessions, purpose)
+            .ok_or_else(|| Error::from_hresult(boundary::E_PENDING))?;
         let probe: ITfEditSession = LayoutProbe {
             state: state.clone(),
-            ticket,
+            ticket: ticket.clone(),
             generation: Arc::clone(&self.generation),
             requested_generation: self.generation.load(Ordering::Acquire),
+            _permit: permit,
             _module: ModuleLease::new(),
         }
         .into();
@@ -232,31 +247,31 @@ impl TextService {
                 .RequestEditSession(tid, &probe, TF_ES_ASYNC | TF_ES_READ)
         }
         .and_then(|hr| hr.ok());
+        if result.is_err() {
+            // 宿主拒绝后仍可能持有 edit session，不能只依赖 `Weak` 失效
+            self.lock(&state.layout)?.take(&ticket);
+        }
         result
     }
 }
-#[implement(ITfEditSession)]
+#[implement(ITfEditSession, windows_core::imp::IWeakReferenceSource, Agile = false)]
 /// 持有布局 ticket 的 TSF 只读会话；回调只发送仍与当前编辑状态相符的结果。
 pub(super) struct LayoutProbe {
     /// 持有目标文档上下文，使异步会话可安全读取状态。
     state: Arc<ContextState>,
     /// 本次只读会话在布局调度器中的 ticket 。
-    ticket: u64,
+    ticket: Ticket,
     /// 服务激活代次；与请求时的值不同时不发送布局结果。
     generation: Arc<AtomicU64>,
     /// 排队时观察到的服务代次。
     requested_generation: u64,
+    _permit: edit_session::Permit,
     /// 保持实现 ITfEditSession 的 COM 模块在回调期间加载。
     _module: ModuleLease,
 }
-impl Drop for LayoutProbe {
-    fn drop(&mut self) {
-        // TSF 可能丢弃而不执行会话。
-        if let Ok(mut layout) = self.state.layout.try_lock() {
-            layout.take(self.ticket);
-        }
-    }
-}
+
+boundary::no_weak_reference!(LayoutProbe_Impl);
+
 impl ITfEditSession_Impl for LayoutProbe_Impl {
     /// 使用 TSF 读 cookie 查询当前组合几何，并在发送前复核其有效性。
     /// 暂时无法取得文本几何时静默放弃本次更新，不影响键入。
@@ -269,7 +284,7 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                 .layout
                 .try_lock()
                 .map_err(|_| Error::from_hresult(boundary::E_FAIL))?
-                .take(self.ticket)
+                .take(&self.ticket)
             else {
                 return Ok(());
             };
@@ -308,7 +323,11 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             // GetScreenExt 的小矩形可能先于文本点移动。
             // 因此先校验并接受点状锚点，同一 composition 内暂时不匹配时保留已验证位置，
             // 避免候选框闪烁或者消失。
-            let is_point = !clipped.as_bool() && rect.left == rect.right && rect.top == rect.bottom;
+            // 全零矩形表示文本不可见，不是位于原点的文本点（见 `TsfLayout!Bounds`）
+            let is_point = !clipped.as_bool()
+                && rect != RECT::default()
+                && rect.left == rect.right
+                && rect.top == rect.bottom;
             let mut document_valid = false;
             let point_document = if is_point {
                 let document = unsafe { view.GetScreenExt() };
@@ -343,7 +362,8 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                     .try_lock()
                     .map_err(|_| Error::from_hresult(boundary::E_FAIL))?
                     .as_ref()
-                    != Some(&composition)
+                    .map(Interface::as_raw)
+                    != Some(composition.as_raw())
             {
                 return Ok(());
             }
@@ -355,7 +375,7 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                     .try_lock()
                     .map_err(|_| Error::from_hresult(boundary::E_FAIL))?;
                 // GetTextExt 等调用可能重入 OnLayoutChange，即使仍在同一视图也要丢弃旧坐标。
-                if layout.serial != self.ticket {
+                if layout.serial != *self.ticket {
                     return Ok(());
                 }
                 if point_document && rect.bottom > rect.top {
@@ -494,7 +514,7 @@ fn physical_text_rect(view: &ITfContextView, rect: RECT) -> RECT {
 
 /// 同时转换矩形的左上与右下角点，避免产出混合坐标系的矩形。
 ///
-/// 与 `TsfLayout!BothCorners` 在失败时丢弃锚点不同，此处转换失败时回退为原始 `GetTextExt` 屏幕坐标。
+/// 对应 `TsfLayout!BothCorners`：任一角点转换失败时，整体回退为原始 `GetTextExt` 屏幕坐标。
 fn convert_rect(rect: RECT, mut convert: impl FnMut(&mut POINT) -> bool) -> RECT {
     let mut start = POINT {
         x: rect.left,
@@ -542,6 +562,15 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_released_without_running_does_not_absorb_later_requests() {
+        let mut schedule = LayoutSchedule::default();
+        let dropped = schedule.request_composition(1);
+        assert!(schedule.request_composition(2).is_none());
+        drop(dropped);
+        assert!(schedule.request_composition(3).is_some());
+    }
+
+    #[test]
     fn coalesces_and_old_drop_cannot_cancel_next_probe() {
         let mut schedule = LayoutSchedule::default();
         let first = schedule.request_composition(1).unwrap();
@@ -549,11 +578,11 @@ mod tests {
             assert!(schedule.request_composition(2).is_none());
         }
         assert!(matches!(
-            schedule.take(first),
+            schedule.take(&first),
             Some(LayoutPurpose::Composition { visit: 2 })
         ));
         let second = schedule.request_composition(3).unwrap();
-        assert!(schedule.take(first).is_none());
-        assert!(schedule.take(second).is_some());
+        assert!(schedule.take(&first).is_none());
+        assert!(schedule.take(&second).is_some());
     }
 }

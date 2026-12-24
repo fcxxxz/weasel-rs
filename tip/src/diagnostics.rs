@@ -15,14 +15,6 @@ use std::{
 static WRITERS: AtomicUsize = AtomicUsize::new(0);
 static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
-static THREADS: Mutex<Vec<(std::thread::JoinHandle<()>, crate::module::ModuleLease)>> =
-    Mutex::new(Vec::new());
-
-pub(crate) fn reap_finished() {
-    if let Ok(mut threads) = THREADS.try_lock() {
-        threads.retain(|(thread, _)| !thread.is_finished());
-    }
-}
 thread_local! {
     static CURRENT: RefCell<Weak<Recorder>> = RefCell::new(Weak::new());
 }
@@ -105,13 +97,22 @@ impl FaultState {
     /// 此路径不等待锁；锁竞争时仍保留故障门闩，但首因可能无法落入记录器。
     #[track_caller]
     pub(crate) fn mark(&self, reason: &'static str, code: u64) {
+        self.mark_at(Location::caller(), reason, code);
+    }
+
+    pub(crate) fn mark_at(
+        &self,
+        site: &'static Location<'static>,
+        reason: &'static str,
+        code: u64,
+    ) {
         if self.flag.swap(true, Ordering::AcqRel) {
             return;
         }
         let fault = Event {
             time: SystemTime::now(),
             thread: std::thread::current().id(),
-            site: Location::caller(),
+            site,
             kind: reason,
             value: code,
         };
@@ -168,12 +169,8 @@ impl Recorder {
     /// 在辅助线程保存报告或显示对话框。
     ///
     /// 线程数、同时写入数和对话框数均受限；所有争用都以跳过本次操作处理，不能阻塞宿主
-    /// 回调。线程持有模块租约，句柄由全局列表保留至 `is_finished`，且不会在回调中 join。
+    /// 回调。线程句柄和模块租约由 [`crate::module::spawn`] 保留至线程终止，且不会在回调中 join。
     fn save(&self, fault: Option<Event>, dialog: Option<bool>) {
-        let Ok(mut threads) = THREADS.try_lock() else {
-            return;
-        };
-        threads.retain(|(thread, _)| !thread.is_finished());
         struct Dialog(bool);
         impl Drop for Dialog {
             fn drop(&mut self) {
@@ -202,63 +199,55 @@ impl Recorder {
             }
         }
         let writer = Writer;
-        // Keep the lease outside the thread until is_finished(), including its
-        // Rust epilogue/TLS destructors. Never join from a host callback.
-        let lease = crate::module::ModuleLease::new();
         let id = self.id;
         let report_saved = self.saved.clone();
         let slot = id % 4 * 2 + usize::from(dialog.is_some());
         let fault = fault.or_else(|| self.first_fault.try_lock().ok().and_then(|v| v.clone()));
-        let thread = std::thread::Builder::new()
-            .name("weasel-tip-diagnostic".into())
-            .spawn(move || {
-                let _writer = writer;
-                let _dialog = dialog_guard;
-                let _ = std::panic::catch_unwind(|| {
-                    let about = weasel_common::about::information("TIP（当前宿主）");
-                    if dialog == Some(false) {
-                        weasel_common::about::show(&about);
-                        return;
-                    }
-                    let mut summary = format!("{about}\n\nTIP 实例：{id}\n首次故障：{fault:?}\n");
-                    let report = format!(
-                        "weasel-tip {} arch={} pid={} instance={}\nfirst_fault={fault:?}\n",
-                        env!("CARGO_PKG_VERSION"),
-                        std::env::consts::ARCH,
-                        std::process::id(),
-                        id
-                    );
-                    let mut roots = Vec::new();
-                    if let Some(root) = std::env::var_os("LOCALAPPDATA") {
-                        roots.push(std::path::PathBuf::from(root));
-                    }
-                    roots.push(std::env::temp_dir());
-                    let mut saved = None;
-                    for root in roots {
-                        let dir = root.join("Weasel-RS/Diagnostics");
-                        if write_report(&dir, slot, report.as_bytes()).is_ok() {
-                            saved =
-                                Some(dir.join(format!("tip-{}-{slot}.log", std::process::id())));
-                            if dialog.is_none() {
-                                report_saved.store(true, Ordering::Release);
-                            }
-                            break;
+        let _ = crate::module::spawn("weasel-tip-diagnostic", move || {
+            let _writer = writer;
+            let _dialog = dialog_guard;
+            let _ = std::panic::catch_unwind(|| {
+                let about = weasel_common::about::information("TIP（当前宿主）");
+                if dialog == Some(false) {
+                    weasel_common::about::show(&about);
+                    return;
+                }
+                let mut summary = format!("{about}\n\nTIP 实例：{id}\n首次故障：{fault:?}\n");
+                let report = format!(
+                    "weasel-tip {} arch={} pid={} instance={}\nfirst_fault={fault:?}\n",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::ARCH,
+                    std::process::id(),
+                    id
+                );
+                let mut roots = Vec::new();
+                if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+                    roots.push(std::path::PathBuf::from(root));
+                }
+                roots.push(std::env::temp_dir());
+                let mut saved = None;
+                for root in roots {
+                    let dir = root.join("Weasel-RS/Diagnostics");
+                    if write_report(&dir, slot, report.as_bytes()).is_ok() {
+                        saved = Some(dir.join(format!("tip-{}-{slot}.log", std::process::id())));
+                        if dialog.is_none() {
+                            report_saved.store(true, Ordering::Release);
                         }
+                        break;
                     }
-                    if dialog == Some(true) {
-                        summary.push_str(&match saved {
-                            Some(path) => format!("\n日志：{}", path.display()),
-                            None => "\n日志保存失败（目录可能不可写），可按 Ctrl+C 复制此对话框。"
-                                .into(),
-                        });
-                        summary.push_str("\n\nCtrl+C 可复制对话框内容。");
-                        weasel_common::about::show(&summary);
-                    }
-                });
+                }
+                if dialog == Some(true) {
+                    summary.push_str(&match saved {
+                        Some(path) => format!("\n日志：{}", path.display()),
+                        None => {
+                            "\n日志保存失败（目录可能不可写），可按 Ctrl+C 复制此对话框。".into()
+                        }
+                    });
+                    summary.push_str("\n\nCtrl+C 可复制对话框内容。");
+                    weasel_common::about::show(&summary);
+                }
             });
-        if let Ok(thread) = thread {
-            threads.push((thread, lease));
-        }
+        });
     }
 }
 

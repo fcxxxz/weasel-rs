@@ -1,6 +1,6 @@
 //! Server 端等待引擎线程处理的工作调度队列，对应 `SharedEngine.tla`。
 
-use alloc::collections::VecDeque;
+use alloc::{collections::VecDeque, vec::Vec};
 
 use crate::message::{ToServer, WINDOW};
 
@@ -14,6 +14,8 @@ const PROBE_CAPACITY: usize = 1;
 pub struct Schedule<Connection, SessionId, Action, Mode> {
     /// 仅存放仍有待处理工作的连接队列，按轮转顺序从队首依次取出。
     lanes: VecDeque<Lane<Connection, Work<SessionId, Action, Mode>>>,
+    /// 引擎已取走 `Attach`、但尚未取走断线通知的连接；只有它们离开时需要引擎清理会话。
+    attached: Vec<Connection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +43,7 @@ impl<Connection, SessionId, Action, Mode> Default
     fn default() -> Self {
         Self {
             lanes: VecDeque::new(),
+            attached: Vec::new(),
         }
     }
 }
@@ -99,18 +102,9 @@ impl<Connection: Eq, SessionId, Action, Mode> Schedule<Connection, SessionId, Ac
     }
 
     fn leave(&mut self, connection: Connection, work: Work<SessionId, Action, Mode>) {
-        let lane = self
-            .lanes
-            .iter()
-            .position(|lane| lane.connection == connection)
-            .and_then(|index| self.lanes.remove(index));
-        // 如果 Attach 尚未被引擎处理，说明该连接还未关联会话；直接丢弃可避免引擎卡顿时反复重连堆积无效任务
-        let is_unknown = lane.is_some_and(|lane| {
-            lane.items
-                .iter()
-                .any(|item| matches!(item, Work::Message(ToServer::Attach(_))))
-        });
-        if !is_unknown {
+        self.lanes.retain(|lane| lane.connection != connection);
+        // Attach 尚未被引擎取走时连接还未关联 session，直接丢弃以免引擎卡顿时堆积无效任务
+        if self.attached.contains(&connection) {
             self.add_lane(connection, work);
         }
     }
@@ -123,11 +117,20 @@ impl<Connection: Eq, SessionId, Action, Mode> Schedule<Connection, SessionId, Ac
     }
 }
 
-impl<Connection: Clone, SessionId, Action, Mode> Schedule<Connection, SessionId, Action, Mode> {
+impl<Connection: Clone + Eq, SessionId, Action, Mode>
+    Schedule<Connection, SessionId, Action, Mode>
+{
     pub fn pop(&mut self) -> Option<(Connection, Work<SessionId, Action, Mode>)> {
         let mut lane = self.lanes.pop_front()?;
         let item = lane.items.pop_front()?;
         let connection = lane.connection.clone();
+        match item {
+            Work::Message(ToServer::Attach(_)) => self.attached.push(connection.clone()),
+            Work::Message(_) => {}
+            Work::Disconnected | Work::Detached => {
+                self.attached.retain(|attached| *attached != connection);
+            }
+        }
         if !lane.items.is_empty() {
             self.lanes.push_back(lane);
         }

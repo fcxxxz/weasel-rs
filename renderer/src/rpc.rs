@@ -114,6 +114,11 @@ async fn run_rpc(server: RpcServer, mut ui: UiHandle) -> Result<(), String> {
         let _ = parent_exit.send(());
     })
     .map_err(|e| e.to_string())?;
+    let monitored = commands.clone();
+    tokio::spawn(crate::watchdog::kill_when_stuck(
+        ui.progress.clone(),
+        move || monitored.probe(),
+    ));
     let mut tasks = JoinSet::new();
     let mut routes: HashMap<Owner, mpsc::Sender<RendererEvent>> = HashMap::new();
     let mut next_owner = 0_u64;

@@ -128,6 +128,8 @@ fn a_probe_has_its_own_place_in_the_queue() {
 #[test]
 fn disconnecting_drops_waiting_messages() {
     let mut schedule = Schedule::default();
+    assert_eq!(schedule.push(0, attach()), Ok(()));
+    assert_eq!(schedule.pop(), Some((0, Work::Message(attach()))));
     assert_eq!(schedule.push(0, input()), Ok(()));
     assert_eq!(schedule.push(1, input()), Ok(()));
     schedule.disconnect(0);
@@ -138,13 +140,17 @@ fn disconnecting_drops_waiting_messages() {
 /// 对应 `Bounded`：引擎停顿期间 TIP 反复断开重连，调度队列中不应无限堆积失效连接的工作项。
 #[test]
 fn reconnecting_while_the_engine_is_stalled_leaves_nothing_behind() {
-    let mut schedule = Schedule::default();
-    for connection in 0..10 * WINDOW {
-        assert_eq!(schedule.push(connection, attach()), Ok(()));
-        assert_eq!(schedule.push(connection, input()), Ok(()));
-        schedule.disconnect(connection);
+    // 覆盖 Attach 前、Attach 后、Input 后三种断线时机
+    for queued in 0..=2 {
+        let mut schedule = Schedule::default();
+        for connection in 0..10 * WINDOW {
+            for message in [attach(), input()].into_iter().take(queued) {
+                assert_eq!(schedule.push(connection, message), Ok(()));
+            }
+            schedule.disconnect(connection);
+        }
+        assert_eq!(schedule.pop(), None);
     }
-    assert_eq!(schedule.pop(), None);
 }
 
 #[test]

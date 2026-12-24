@@ -2,6 +2,8 @@
 
 use weasel_ipc_core::message::{Outcome, Position, ProbeId, Seq, Update};
 
+use crate::rpc::limits::protocol::MAX_CANDIDATES_PER_PAGE;
+
 use super::{
     Composition, Mode, Output, SessionId, Snapshot, ToTip, VERSION,
     proto::{self, Policy, ServerFrame, rejected::Reason, server_frame::Body},
@@ -177,7 +179,7 @@ fn read_update(update: proto::Update) -> Update<Output, Mode> {
         handled: update.handled,
         commit: update.commit,
         composition,
-        candidates: update.candidate_page.unwrap_or_default(),
+        candidates: read_candidates(update.candidate_page.unwrap_or_default()),
         open_emoji_panel: update.open_emoji_panel,
         mode_indicator: update.mode_indicator_id,
     };
@@ -187,6 +189,15 @@ fn read_update(update: proto::Update) -> Update<Output, Mode> {
         result: (update.seq > update.cancel_seq).then_some(Outcome { output, candidates }),
         mode: Mode::from_ascii(update.ascii_mode),
     }
+}
+
+/// 宿主会用数量和选中项索引自己的数组，因此限制在有效范围内。
+fn read_candidates(mut page: proto::CandidatePage) -> proto::CandidatePage {
+    page.candidates.truncate(MAX_CANDIDATES_PER_PAGE);
+    page.candidates.shrink_to_fit();
+    let last = page.candidates.len().saturating_sub(1);
+    page.selected = page.selected.min(last as u32);
+    page
 }
 
 fn read_snapshot(snapshot: proto::Snapshot) -> Option<Snapshot> {

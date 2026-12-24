@@ -31,46 +31,52 @@ impl TextService {
         let Some(state) = self.find_context(&context)? else {
             return Ok(());
         };
+        let record = record.as_ref();
+        let scope_changed = match record.map(is_scope_changed) {
+            None | Some(Ok(false)) => false,
+            Some(Ok(true)) => {
+                state.secure_field_changed();
+                true
+            }
+            Some(Err(_)) => {
+                state.expire_secure_field();
+                true
+            }
+        };
         let selection_changed = record
-            .to_owned()
             .map(|record| unsafe { record.GetSelectionStatus() })
             .transpose()?
             .is_some_and(|changed| changed.as_bool());
-        let scope_changed = record
-            .to_owned()
-            .is_some_and(|record| is_scope_changed(&record).unwrap_or(true));
-        if scope_changed {
-            state.secure_field_stale.store(true, Ordering::Release);
-        }
         if selection_changed || scope_changed {
             self.queue_secure_field_probe(&state)?;
         }
         if state.editing.load(Ordering::Acquire) || !self.is_focused(&state)? {
             return Ok(());
         }
+        let visit = self.visit(&state);
         // 宿主未提供有效选区时无法判断是否发生光标移动，按未移动处理
         let caret_moved = selection_changed && self.remember_caret(&state, ec).unwrap_or(false);
         let composition = self.lock(&state.composition)?.clone();
         // 组字期间本 TIP 写入 preedit 也会触发本回调，因此只在宿主移动了光标时才需重新探测
         if composition.is_none() || caret_moved {
-            state.secure_field_stale.store(true, Ordering::Release);
+            state.expire_secure_field();
         }
         let Some(composition) = composition else {
             // 尚未写入宿主的待提交内容属于移动前的光标位置，需在此放弃，对应 `HostText.tla` 中的 `MoveCaret`
             if caret_moved && !self.lock(&self.session)?.is_settled() {
-                self.leave(Uncommitted::Keep)?;
+                self.leave(&visit, Uncommitted::Keep)?;
             }
             return Ok(());
         };
         let range = unsafe { composition.GetRange()? };
         if is_deleted_by_host(&state, &range, ec)? {
-            return self.leave(Uncommitted::Deleted);
+            return self.leave(&visit, Uncommitted::Deleted);
         }
         if selection_changed
             && let Some((selected, _)) = selection(&context, ec)?
             && is_outside(&selected, &range, ec)?
         {
-            self.leave(Uncommitted::Keep)?;
+            self.leave(&visit, Uncommitted::Keep)?;
         }
         Ok(())
     }
@@ -81,13 +87,25 @@ impl TextService {
         terminated: &ITfComposition,
         ec: TfEditCookie,
     ) -> Result<()> {
-        if let Some(state) = self.focused_state()?
-            && self.lock(&state.composition)?.as_ref() == Some(terminated)
-        {
-            self.leave(Uncommitted::Terminated)?;
+        let mut left = None;
+        if let Some(state) = self.focused_state()? {
+            let visit = self.visit(&state);
+            let current = self.lock(&state.composition)?.clone();
+            // 比较 COM 身份时宿主可能重入，须确认它仍是当前的 composition
+            if let Some(current) = current
+                && current == *terminated
+                && self
+                    .lock(&state.composition)?
+                    .as_ref()
+                    .is_some_and(|active| active.as_raw() == current.as_raw())
+            {
+                self.leave(&visit, Uncommitted::Terminated)?;
+                // 待提交的结果随后才写入，届时须确认输入框仍允许 Rime
+                left = Some(self.visit(&state));
+            }
         }
         match self.take_leftover(terminated)? {
-            Some(leftover) => self.finish(leftover, ec, true),
+            Some(leftover) => self.finish(leftover, ec, true, left.as_ref()),
             None => Ok(()),
         }
     }

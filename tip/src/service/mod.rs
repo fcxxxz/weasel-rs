@@ -11,7 +11,7 @@ mod candidate_list;
 mod composition;
 mod context;
 mod host_edit;
-use context::ContextState;
+use context::{ContextState, Visit};
 use range::{collapse_end, restore_selection, selection, set_range_text, set_selection};
 mod display_attribute;
 mod edit_session;
@@ -20,6 +20,7 @@ mod key_event;
 mod language_bar;
 mod layout;
 mod lifecycle;
+mod mode_sync;
 mod range;
 mod secure_input;
 mod turn;
@@ -28,8 +29,8 @@ use display_attribute::{DisplayAttributeEnumerator, DisplayAttributeInfo};
 use std::{
     ptr,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -56,7 +57,6 @@ use crate::bindings::{
 };
 use crate::session::Session;
 use crate::{bindings, boundary, update_window};
-use weasel_common::input::Mode;
 use windows_core::{BOOL, Error, GUID, IUnknown, IUnknownImpl, Interface, Ref, Result, implement};
 
 use crate::module::ModuleLease;
@@ -66,6 +66,7 @@ fn not_implemented<T>() -> Result<T> {
     Err(Error::from_hresult(E_NOTIMPL))
 }
 
+// 服务及其回调持有当前 apartment 的 TSF 接口，不能启用默认的自由线程封送。
 #[implement(
     ITfTextInputProcessor,
     ITfTextInputProcessorEx,
@@ -77,7 +78,9 @@ fn not_implemented<T>() -> Result<T> {
     ITfCompositionSink,
     ITfActiveLanguageProfileNotifySink,
     ITfDisplayAttributeProvider,
-    ITfCompartmentEventSink
+    ITfCompartmentEventSink,
+    windows_core::imp::IWeakReferenceSource,
+    Agile = false
 )]
 /// 暴露 TSF 文本服务接口并持有线程单元内的上下文、调度器和连接状态。
 pub(crate) struct TextService {
@@ -85,16 +88,22 @@ pub(crate) struct TextService {
     contexts: Mutex<Vec<Arc<ContextState>>>,
     /// 当前焦点上下文 ID；无焦点时为空。
     focused_context: Mutex<Option<u64>>,
+    /// 收到焦点通知、焦点改变或停用时递增，用于发现调用宿主期间发生的焦点切换。
+    focus_serial: AtomicU64,
     /// 组字期间宿主把焦点设为空的时刻；此时 `focused_context` 仍保留原上下文。
     focus_lost_at: Mutex<Option<Instant>>,
     /// 配对 TSF 测试按键与实际按键回调的单项缓存。
     tested_key: Mutex<Option<key_event::TestedKey>>,
     /// 当前服务持有 TSF 写锁的回调层数，跨 context 重入时仍有效。
     write_depth: AtomicU32,
+    /// 宿主尚未释放的 edit session 数量，见 [`edit_session::Permit`]。
+    live_sessions: Arc<AtomicUsize>,
     /// 服务是否已激活并可接收输入。
     activated: AtomicBool,
     /// 释放资源因重入而延后时置位，供后续维护重试。
     teardown_pending: AtomicBool,
+    /// 正在执行宿主的 `Deactivate` 调用，期间拒绝重新激活。
+    deactivating: AtomicBool,
     /// 阻止并发或重入执行重复的拆卸流程。
     tearing_down: AtomicBool,
     /// 记录故障、隔离上下文并请求维护的状态。
@@ -107,30 +116,12 @@ pub(crate) struct TextService {
     passed_replay: Mutex<Option<(u16, u64)>>,
     /// 已退出但仍等待宿主批准 edit session 收尾的残留 composition 列表。
     leftovers: Mutex<Vec<composition::Leftover>>,
-    /// 已持久化写入宿主 compartment 的输入模式缓存，用于避免重复写入。
-    remembered_mode: Mutex<Option<Mode>>,
-    /// 已响应宿主标准 compartment 变更而向 Server 请求、但尚未确认的目标输入模式。
-    requested_mode: Mutex<Option<Mode>>,
-    /// 标记正在主动写入标准 compartment，用于忽略由此触发的 `OnChange` 回调。
-    publishing_mode: AtomicBool,
-    /// 标准输入模式 compartment 的事件订阅 cookie。
-    mode_cookies: Mutex<Vec<(GUID, u32)>>,
+    /// [`Session`] 与标准 compartment 的输入模式同步状态。
+    mode_sync: Mutex<mode_sync::ModeSync>,
     /// 用于在 TSF 回调之外请求维护的窗口。
     update_window: Mutex<Option<update_window::UpdateWindow>>,
-    /// 当前通过 TSF UIElement 接口向宿主暴露的候选列表。
-    candidate_list: Mutex<Option<candidate_list::Published>>,
-    /// TSF 语言栏对象。
-    language_bar: Mutex<Option<Arc<language_bar::LanguageBar>>>,
-    /// 当前宿主线程管理器 COM 接口。
-    thread_mgr: Mutex<Option<ITfThreadMgr>>,
-    /// 线程管理器事件接收器的订阅 cookie。
-    thread_mgr_event_sink_cookie: Mutex<Option<u32>>,
-    /// 线程焦点事件接收器的订阅 cookie。
-    thread_focus_sink_cookie: Mutex<Option<u32>>,
-    /// TSF 按键管理器接口。
-    keystroke_mgr: Mutex<Option<ITfKeystrokeMgr>>,
-    /// 注册 TSF 按键接收器时分配的客户端 ID。
-    keystroke_client_id: Mutex<Option<TfClientId>>,
+    /// 向宿主注册的 sink、UIElement/语言栏及对应 cookie。
+    registration: Mutex<lifecycle::Registration>,
     /// 注册后供 TSF 文本属性使用的显示属性原子值。
     display_attribute_atom: Mutex<Option<TfGuidAtom>>,
     /// 宿主 TSF 是否处于安全模式。
@@ -138,6 +129,8 @@ pub(crate) struct TextService {
     /// 保证此 COM 服务实例存活期间实现模块不会卸载。
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(TextService_Impl);
 
 impl TextService {
     #[track_caller]
@@ -165,29 +158,23 @@ impl TextService {
         Self {
             contexts: Mutex::new(Vec::new()),
             focused_context: Mutex::new(None),
+            focus_serial: AtomicU64::new(0),
             focus_lost_at: Mutex::new(None),
             tested_key: Mutex::new(None),
             write_depth: AtomicU32::new(0),
+            live_sessions: Arc::default(),
             activated: AtomicBool::new(false),
             teardown_pending: AtomicBool::new(false),
+            deactivating: AtomicBool::new(false),
             tearing_down: AtomicBool::new(false),
             faulted: crate::diagnostics::FaultState::new(false),
             generation: Arc::new(AtomicU64::new(0)),
             session: Arc::new(Mutex::new(Session::new(None))),
             passed_replay: Mutex::new(None),
             leftovers: Mutex::new(Vec::new()),
-            remembered_mode: Mutex::new(None),
-            requested_mode: Mutex::new(None),
-            publishing_mode: AtomicBool::new(false),
-            mode_cookies: Mutex::new(Vec::new()),
+            mode_sync: Mutex::default(),
             update_window: Mutex::new(None),
-            candidate_list: Mutex::new(None),
-            language_bar: Mutex::new(None),
-            thread_mgr: Mutex::new(None),
-            thread_mgr_event_sink_cookie: Mutex::new(None),
-            thread_focus_sink_cookie: Mutex::new(None),
-            keystroke_mgr: Mutex::new(None),
-            keystroke_client_id: Mutex::new(None),
+            registration: Mutex::default(),
             display_attribute_atom: Mutex::new(None),
             secure_mode: AtomicBool::new(false),
             _module: ModuleLease::new(),
@@ -198,7 +185,7 @@ impl TextService {
 impl Drop for TextService {
     /// 最后一个 COM 持有者释放服务时执行可重入安全的内部拆卸。
     fn drop(&mut self) {
-        self.deactivate_internal();
+        boundary::cleanup(|| self.deactivate_internal());
     }
 }
 

@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 
 # 需要跨多个状态判断的时序性质（PROPERTY）；其余均为单状态不变式（INVARIANT）。
 TEMPORAL = {
-    "Refines", "EngineOnce", "ModeSurvives",
+    "Refines", "EngineOnce", "CancelledKept", "NoSkip", "ModeSurvives",
     "KeysResolve", "OutputDrains", "HostReleased", "Recovers", "TimeAdvances",
     "AbandonedSettles", "TipForward", "AlwaysServes",
     "PickInHand", "DropsJustified", "UsableTakesLetter", "RepeatPreservesComposition", "HostGivenTime",
@@ -109,7 +109,7 @@ SAFETY = ["InOrder", "ExactlyOnce", "RightWindow", "LettersNotSwallowed", "Drops
           "Agreement", "OneWait", "Bounded", "NoSendAfterRefusal", "PickedNeverRaw",
           "PickInHand", "ClickOnShown", "CandidatesCurrent", "KeysFresh", "WholePress",
           "NoLateWrite", "ComboNotReplayed", "ComboInHand", "AcksInOrder"]
-PROTOCOL = SAFETY + ["Refines", "EngineOnce", "ModeSurvives"]
+PROTOCOL = SAFETY + ["Refines", "EngineOnce", "CancelledKept", "NoSkip", "ModeSurvives"]
 
 protocol.holds("link", "断线重连后保持协议安全与状态一致", PROTOCOL, MaxConn=2)
 protocol.holds("crash", "Server 崩溃重启并切换新实例", PROTOCOL, MaxConn=2, MaxCrash=1)
@@ -187,6 +187,10 @@ protocol.breaks("event-stuck", "透传按键时未将排在前面的事件标记
                 bug="EventsStuck", Kinds=KEYS | {"E"})
 protocol.breaks("mode-lost", "新建 session 时未沿用本地已知的中英文模式", "ModeSurvives",
                 bug="ModeLost", N=1, MaxConn=2, MaxCrash=1, Modes=True)
+protocol.breaks("cancelled-lost", "断线时丢弃已取消但尚未处理的输入，模式切换随之丢失", "CancelledKept",
+                bug="CancelledLost", N=2, Kinds=KEYS | {"E"}, MaxConn=2, Modes=True)
+protocol.breaks("resend-skips-cancelled", "重连后漏发较早的已取消输入，直接执行后面的输入", "NoSkip",
+                bug="ResendSkipsCancelled", N=2, Kinds=KEYS | {"E"}, MaxConn=2, Modes=True)
 protocol.breaks("sync-keeps-mode", "忽略清空 composition 后引擎返回的新模式", "Agreement",
                 bug="SyncKeepsMode", N=2, MaxCtx=2, Modes=True)
 protocol.breaks("engine-repeats", "重连补发的按键被引擎重复处理两次", "EngineOnce",

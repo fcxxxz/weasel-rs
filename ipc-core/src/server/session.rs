@@ -13,6 +13,8 @@ pub trait Engine {
     type Output;
     type Composition;
 
+    /// 判断是否为按键释放。
+    fn is_release(action: &Self::Action) -> bool;
     /// 清空当前的组合状态与按键按下状态（所有按键均视为已释放）。
     ///
     /// 重置过程中产生的任何文本输出均直接丢弃。
@@ -103,8 +105,13 @@ impl<Output: Clone> Session<Output> {
             return None;
         }
 
-        let reaction = engine.process(input.action);
         self.last = input.seq;
+        // 取消时 reset 已释放仍按下的键，跳过后续已取消的释放以免重复触发
+        if input.seq <= input.progress.cancel && Ime::is_release(&input.action) {
+            return Some(self.update(engine, input.seq, None));
+        }
+
+        let reaction = engine.process(input.action);
         if reaction.candidates_changed {
             self.candidates = input.seq;
         }

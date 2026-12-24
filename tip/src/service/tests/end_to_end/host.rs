@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
 };
 
-use windows_core::{ComObject, IUnknown, Interface, Ref, Result, implement};
+use windows_core::{BSTR, ComObject, IUnknown, Interface, Ref, Result, implement};
 
 use crate::bindings::*;
 
@@ -29,10 +29,12 @@ pub enum FailingRead {
 }
 
 /// 模拟单个输入框的文本存储与选区状态。
-#[implement(ITextStoreACP, ITfContextOwnerCompositionSink)]
+#[implement(ITextStoreACP, ITfContextOwnerCompositionSink, Agile = false)]
 pub struct TextStore {
     text: RefCell<Vec<u16>>,
     selection: Cell<(i32, i32)>,
+    /// 选区的活动端是否为起点，即用户从后往前选择。
+    is_reversed: Cell<bool>,
     sink: RefCell<Option<ITextStoreACPSink>>,
     editing: Cell<Editing>,
     /// 模拟密码框（向 TSF 返回 `IS_PASSWORD`）。
@@ -46,6 +48,12 @@ pub struct TextStore {
     selection_refusals: Cell<u32>,
     /// 下次 `SetSelection` 时触发的一次性回调，用于模拟宿主重入。
     on_selection: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// 下次 `GetSelection` 时执行。
+    on_read: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// 下次查询 InputScope 时执行。
+    pub(super) on_scope: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// 下次 `GetStatus` 时执行。
+    pub(super) on_status: RefCell<Option<Box<dyn FnOnce()>>>,
     lock: Cell<u32>,
     /// 记录缺少所需锁权限的访问（实际锁标志, 需要锁标志）。
     pub(super) invalid_access: Cell<Option<(u32, u32)>>,
@@ -53,8 +61,17 @@ pub struct TextStore {
     pub(super) composition: super::Lifecycle<()>,
     /// 剩余需要拒绝 `OnStartComposition` 的次数。
     pub(super) start_refusals: Cell<u32>,
+    /// 每次 `OnStartComposition` 时执行。
+    pub(super) on_start: RefCell<Option<Box<dyn Fn()>>>,
+    /// 下次 `OnEndComposition` 时执行。
+    pub(super) on_end: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// 单次 `SetText` 最多接受的 UTF-16 code unit 数，超出部分被截去。
+    pub(super) text_limit: Cell<usize>,
     /// `GetTextExt` 返回矩形的顶部纵坐标，用于模拟视图滚动。
     pub(super) top: Cell<i32>,
+    /// 不为 `None` 时由 `GetTextExt` 原样返回，用于模拟返回文本点或全零矩形的宿主。
+    pub(super) rect: Cell<Option<RECT>>,
+    pub(super) screen: Cell<RECT>,
     /// 下次 `GetTextExt` 时触发的一次性回调，用于模拟取样期间重入布局变化。
     pub(super) on_rect: RefCell<Option<Box<dyn FnOnce()>>>,
     postponed: Cell<u32>,
@@ -67,6 +84,7 @@ impl TextStore {
         ComObject::new(Self {
             text: RefCell::default(),
             selection: Cell::default(),
+            is_reversed: Cell::default(),
             sink: RefCell::default(),
             editing: Cell::new(Editing::Allowed),
             scope: Cell::new(None),
@@ -76,12 +94,20 @@ impl TextStore {
             text_refusals: Cell::new(0),
             selection_refusals: Cell::new(0),
             on_selection: RefCell::default(),
+            on_read: RefCell::default(),
+            on_scope: RefCell::default(),
+            on_status: RefCell::default(),
             lock: Cell::new(0),
             invalid_access: Cell::default(),
             composition: super::Lifecycle::default(),
             start_refusals: Cell::default(),
+            on_start: RefCell::default(),
+            on_end: RefCell::default(),
+            text_limit: Cell::new(usize::MAX),
             top: Cell::default(),
             on_rect: RefCell::default(),
+            rect: Cell::default(),
+            screen: Cell::default(),
             postponed: Cell::new(0),
             text_before_composition: RefCell::default(),
         })
@@ -126,6 +152,47 @@ impl TextStore {
         }
     }
 
+    /// 将文档内容换成 `before`、`selected` 和 `after`，并选中 `selected`。
+    pub fn fill(&self, before: &str, selected: &str, after: &str, is_reversed: bool) {
+        let length = |text: &str| text.encode_utf16().count() as i32;
+        let text = [before, selected, after].concat();
+        let change = self.replace(0, self.end(), text.encode_utf16().collect());
+        let start = length(before);
+        self.select(start, start + length(selected));
+        self.is_reversed.set(is_reversed);
+        if let Some(sink) = self.sink() {
+            let _ = unsafe { sink.OnTextChange(0, &change) };
+            let _ = unsafe { sink.OnSelectionChange() };
+        }
+    }
+
+    /// 宿主在 `position` 插入 `text`，选区随之移动。
+    pub fn insert(&self, position: i32, text: &str) {
+        let change = self.replace(position, position, text.encode_utf16().collect());
+        let shift = |edge| {
+            if edge >= position {
+                edge + change.acpNewEnd - position
+            } else {
+                edge
+            }
+        };
+        let (start, end) = self.selection.get();
+        self.selection.set((shift(start), shift(end)));
+        if let Some(sink) = self.sink() {
+            let _ = unsafe { sink.OnTextChange(0, &change) };
+        }
+    }
+
+    /// 改变选区但不通知 TSF，可在持有锁期间使用。
+    pub fn select(&self, start: i32, end: i32) {
+        self.selection.set((start, end));
+        self.is_reversed.set(false);
+    }
+
+    pub fn is_reversed(&self) -> bool {
+        self.is_reversed.get()
+    }
+
     pub fn move_caret(&self, position: i32) {
         self.selection.set((position, position));
         if let Some(sink) = self.sink() {
@@ -140,6 +207,10 @@ impl TextStore {
         }
     }
 
+    pub fn selection(&self) -> (i32, i32) {
+        self.selection.get()
+    }
+
     /// 让接下来 `times` 次文本写入失败。
     pub fn refuse_text(&self, times: u32) {
         self.text_refusals.set(times);
@@ -152,6 +223,15 @@ impl TextStore {
 
     pub fn on_next_selection(&self, action: impl FnOnce() + 'static) {
         *self.on_selection.borrow_mut() = Some(Box::new(action));
+    }
+
+    pub fn on_next_read(&self, action: impl FnOnce() + 'static) {
+        *self.on_read.borrow_mut() = Some(Box::new(action));
+    }
+
+    /// 允许写入，但先不执行此前挂起的请求。
+    pub fn allow_editing_later(&self) {
+        self.editing.set(Editing::Allowed);
     }
 
     pub fn set_password(&self, is_password: bool) {
@@ -189,8 +269,13 @@ impl TextStore {
 
     fn request_scope(&self, count: u32, attributes: *const TS_ATTRID) {
         let is_scope = |index| unsafe { *attributes.add(index as usize) } == GUID_PROP_INPUTSCOPE;
+        let is_requested = !attributes.is_null() && (0..count).any(is_scope);
         self.is_scope_requested
-            .set(self.scope.get().is_some() && !attributes.is_null() && (0..count).any(is_scope));
+            .set(self.scope.get().is_some() && is_requested);
+        let action = is_requested.then(|| self.on_scope.take()).flatten();
+        if let Some(action) = action {
+            action();
+        }
     }
 
     fn sink(&self) -> Option<ITextStoreACPSink> {
@@ -262,6 +347,9 @@ impl ITfContextOwnerCompositionSink_Impl for TextStore_Impl {
         }
         self.composition.begin(());
         *self.text_before_composition.borrow_mut() = Some(self.text());
+        if let Some(action) = &*self.on_start.borrow() {
+            action();
+        }
         Ok(true.into())
     }
 
@@ -276,6 +364,10 @@ impl ITfContextOwnerCompositionSink_Impl for TextStore_Impl {
 
     fn OnEndComposition(&self, _: Ref<'_, ITfCompositionView>) -> Result<()> {
         self.composition.end(());
+        let action = self.on_end.take();
+        if let Some(action) = action {
+            action();
+        }
         Ok(())
     }
 }
@@ -315,6 +407,10 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     }
 
     fn GetStatus(&self) -> Result<TS_STATUS> {
+        let action = self.on_status.take();
+        if let Some(action) = action {
+            action();
+        }
         Ok(TS_STATUS::default())
     }
 
@@ -336,33 +432,52 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     fn GetSelection(
         &self,
         _: u32,
-        _: u32,
+        count: u32,
         selection: *mut TS_SELECTION_ACP,
         fetched: *mut u32,
     ) -> Result<()> {
         self.check_read(FailingRead::Selection)?;
         self.check_lock(TS_LF_READ)?;
+        if count == 0 {
+            unsafe { *fetched = 0 };
+            return Ok(());
+        }
+        let action = self.on_read.take();
+        if let Some(action) = action {
+            action();
+        }
         let (start, end) = self.selection.get();
         unsafe {
             *selection = TS_SELECTION_ACP {
                 acpStart: start,
                 acpEnd: end,
-                ..Default::default()
+                style: TS_SELECTIONSTYLE {
+                    ase: if self.is_reversed.get() {
+                        TF_AE_START
+                    } else {
+                        TF_AE_END
+                    },
+                    fInterimChar: false.into(),
+                },
             };
             *fetched = 1;
         }
         Ok(())
     }
 
-    fn SetSelection(&self, _: u32, selection: *const TS_SELECTION_ACP) -> Result<()> {
+    fn SetSelection(&self, count: u32, selection: *const TS_SELECTION_ACP) -> Result<()> {
         self.check_lock(TS_LF_READWRITE)?;
+        if count != 1 {
+            return fail(E_INVALIDARG.0);
+        }
         refuse(&self.selection_refusals)?;
         let action = self.on_selection.take();
         if let Some(action) = action {
             action();
         }
         let selection = unsafe { &*selection };
-        self.selection.set((selection.acpStart, selection.acpEnd));
+        self.select(selection.acpStart, selection.acpEnd);
+        self.is_reversed.set(selection.style.ase == TF_AE_START);
         Ok(())
     }
 
@@ -419,8 +534,10 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         if start < 0 || end > self.end() || start > end {
             return fail(TS_E_INVALIDPOS);
         }
-        let change = self.replace(start, end, unsafe { read(text, length) });
-        self.selection.set((change.acpNewEnd, change.acpNewEnd));
+        let mut text = unsafe { read(text, length) };
+        text.truncate(self.text_limit.get());
+        let change = self.replace(start, end, text);
+        self.select(change.acpNewEnd, change.acpNewEnd);
         Ok(change)
     }
 
@@ -477,12 +594,12 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         const HEIGHT: i32 = 20;
         self.check_lock(TS_LF_READ)?;
         unsafe {
-            *rect = RECT {
+            *rect = self.rect.get().unwrap_or(RECT {
                 left: start * WIDTH,
                 top: self.top.get(),
                 right: end * WIDTH,
                 bottom: self.top.get() + HEIGHT,
-            };
+            });
             *clipped = false.into();
         }
         let callback = self.on_rect.take();
@@ -493,7 +610,7 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     }
 
     fn GetScreenExt(&self, _: TsViewCookie) -> Result<RECT> {
-        Ok(RECT::default())
+        Ok(self.screen.get())
     }
 
     fn GetWnd(&self, _: TsViewCookie) -> Result<HWND> {
@@ -626,7 +743,7 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     }
 }
 
-#[implement(ITfInputScope)]
+#[implement(ITfInputScope, Agile = false)]
 struct Scope {
     scope: InputScopeManual,
     fails: Rc<Cell<bool>>,
@@ -646,5 +763,21 @@ impl ITfInputScope_Impl for Scope_Impl {
             *count = 1;
         }
         Ok(())
+    }
+
+    fn GetPhrase(&self, _: *mut *mut BSTR, _: *mut u32) -> Result<()> {
+        fail(E_NOTIMPL.0)
+    }
+
+    fn GetRegularExpression(&self) -> Result<BSTR> {
+        fail(E_NOTIMPL.0)
+    }
+
+    fn GetSRGS(&self) -> Result<BSTR> {
+        fail(E_NOTIMPL.0)
+    }
+
+    fn GetXML(&self) -> Result<BSTR> {
+        fail(E_NOTIMPL.0)
     }
 }

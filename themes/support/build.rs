@@ -37,6 +37,8 @@ fn main() {
             "Windows.Win32.PostQuitMessage",
             "Windows.Win32.PostThreadMessageW",
             "Windows.Win32.GetCurrentThreadId",
+            "Windows.Win32.GetCurrentProcess",
+            "Windows.Win32.TerminateProcess",
             "Windows.Win32.SetWindowPos",
             "Windows.Win32.ShowWindow",
             "Windows.Win32.GetDpiForWindow",

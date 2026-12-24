@@ -21,7 +21,7 @@ pub enum Action {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
-    Chinese,
+    Native,
     Ascii,
 }
 
@@ -48,13 +48,16 @@ pub struct Probe {
     pub mode: Cell<Mode>,
     /// 引擎累计处理的输入条数。
     pub processed: Cell<usize>,
+    /// 引擎收到多余按键释放的次数。
+    pub stray_releases: Cell<usize>,
 }
 
 impl Default for Probe {
     fn default() -> Self {
         Self {
-            mode: Cell::new(Mode::Chinese),
+            mode: Cell::new(Mode::Native),
             processed: Cell::default(),
+            stray_releases: Cell::default(),
         }
     }
 }
@@ -62,7 +65,7 @@ impl Default for Probe {
 impl FakeEngine {
     fn end_temporary_mode(&mut self) {
         if self.composition.is_empty() && mem::take(&mut self.temporary_mode) {
-            self.probe.mode.set(Mode::Chinese);
+            self.probe.mode.set(Mode::Native);
         }
     }
 }
@@ -72,6 +75,10 @@ impl Engine for FakeEngine {
     type Mode = Mode;
     type Output = Output;
     type Composition = String;
+
+    fn is_release(action: &Action) -> bool {
+        matches!(action, Action::Key(Key::ShiftUp))
+    }
 
     fn reset(&mut self) {
         self.composition.clear();
@@ -104,10 +111,12 @@ impl Engine for FakeEngine {
             Action::Key(Key::ShiftUp) => {
                 if mem::take(&mut self.shift_held) {
                     self.set_mode(match self.mode() {
-                        Mode::Chinese => Mode::Ascii,
-                        Mode::Ascii => Mode::Chinese,
+                        Mode::Native => Mode::Ascii,
+                        Mode::Ascii => Mode::Native,
                     });
                     self.temporary_mode = !self.composition.is_empty();
+                } else {
+                    self.probe.stray_releases.update(|count| count + 1);
                 }
             }
             // 按住 Shift 期间引擎不消费字母键，便于验证重置后按键状态是否已清空

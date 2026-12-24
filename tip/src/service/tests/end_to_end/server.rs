@@ -27,6 +27,8 @@ use weasel_ipc_core::{
 
 /// X11 键码 `XK_Return`。
 const RETURN: i32 = 0xff0d;
+/// X11 键码 `XK_Escape`。
+const ESCAPE: i32 = 0xff1b;
 const SHIFT_L: i32 = 0xffe1;
 const POLL: Duration = Duration::from_millis(5);
 
@@ -38,7 +40,7 @@ pub struct Server {
 
 #[derive(Default)]
 struct Control {
-    /// 累计收到的按键输入数量。
+    /// 累计执行完的按键输入数量。
     keys: AtomicUsize,
     /// 其中标记为来自隐私输入框的按键数量。
     private_keys: AtomicUsize,
@@ -52,6 +54,8 @@ struct Control {
     drops: AtomicUsize,
     /// 剩余需要拒绝的 `Attach` 次数；拒绝后服务端不主动断开管道，用于验证 TIP 主动重连。
     refusals: AtomicUsize,
+    /// 执行收到的消息但不回复，直到当前连接断开。
+    mutes: AtomicBool,
     /// 模拟消息洪泛：在挂起期间持续向客户端发送无关消息帧。
     floods: AtomicBool,
     /// 最近一次收到有效候选窗锚点位置（`Layout`）的连接编号（从 1 开始）。
@@ -100,6 +104,10 @@ impl Server {
 
     pub fn set_hangs(&self, hangs: bool) {
         self.control.hangs.store(hangs, Ordering::Release);
+    }
+
+    pub fn mute(&self) {
+        self.control.mutes.store(true, Ordering::Release);
     }
 
     pub fn pause_after_mode(&self) {
@@ -159,6 +167,7 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
     for connection in 1_usize.. {
         let pipe = listener.accept().await.unwrap();
         let (mut reader, mut writer) = tokio::io::split(pipe);
+        control.mutes.store(false, Ordering::Release);
         loop {
             let restarted = async {
                 while control.restarts.load(Ordering::Acquire) == generation {
@@ -189,6 +198,7 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
             };
             while control.hangs.load(Ordering::Acquire)
                 && control.restarts.load(Ordering::Acquire) == generation
+                && control.drops.load(Ordering::Acquire) == dropped
             {
                 if control.floods.load(Ordering::Acquire) {
                     let frame = candidate_action(CandidateAction::default());
@@ -196,6 +206,17 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                 } else {
                     tokio::time::sleep(POLL).await;
                 }
+            }
+            // 挂起期间断开时，已读到的消息尚未执行
+            if control.restarts.load(Ordering::Acquire) != generation {
+                generation = control.restarts.load(Ordering::Acquire);
+                sessions = Sessions::default();
+                break;
+            }
+            if control.drops.load(Ordering::Acquire) != dropped {
+                dropped = control.drops.load(Ordering::Acquire);
+                sessions.receive(connection, Work::Disconnected, Duration::ZERO, || None);
+                break;
             }
             let frame = ClientFrame::decode(bytes.as_slice()).unwrap();
             let message = match FromTip::from(frame) {
@@ -226,14 +247,13 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
             {
                 control.hangs.store(true, Ordering::Release);
             }
-            if let ToServer::Input(input) = &message
-                && let Action::Key(key) = input.action
-            {
-                if key.is_private {
-                    control.private_keys.fetch_add(1, Ordering::AcqRel);
-                }
-                control.keys.fetch_add(1, Ordering::AcqRel);
-            }
+            let key = match &message {
+                ToServer::Input(input) => match input.action {
+                    Action::Key(key) => Some(key),
+                    _ => None,
+                },
+                _ => None,
+            };
             let replies =
                 sessions.receive(connection, Work::Message(message), Duration::ZERO, || {
                     let refusals = &control.refusals;
@@ -251,7 +271,16 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                         (SessionId::random().unwrap(), engine)
                     })
                 });
+            if let Some(key) = key {
+                if key.is_private {
+                    control.private_keys.fetch_add(1, Ordering::AcqRel);
+                }
+                control.keys.fetch_add(1, Ordering::AcqRel);
+            }
             for reply in replies {
+                if control.mutes.load(Ordering::Acquire) {
+                    break;
+                }
                 let frame = ServerFrame::new(reply, Policy::default());
                 if data_frame::write(&mut writer, &frame).await.is_err() {
                     break;
@@ -274,6 +303,10 @@ impl Engine for Uppercase {
     type Mode = Mode;
     type Output = Output;
     type Composition = Composition;
+
+    fn is_release(action: &Action) -> bool {
+        matches!(action, Action::Key(key) if key.released)
+    }
 
     fn reset(&mut self) {
         self.composing.clear();
@@ -315,6 +348,10 @@ impl Engine for Uppercase {
         let handled = match action {
             Action::Key(key) if key.released && key.keycode == SHIFT_L => {
                 self.is_ascii = !self.is_ascii;
+                true
+            }
+            Action::Key(key) if !key.released && key.keycode == ESCAPE => {
+                self.composing.clear();
                 true
             }
             Action::Key(key) if !key.released => match u8::try_from(key.keycode) {

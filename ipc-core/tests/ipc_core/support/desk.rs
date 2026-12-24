@@ -17,7 +17,7 @@ use weasel_ipc_core::{
     client::PROGRESS_LIMIT,
     keyboard::{
         self, GIVE_UP, INSPECT_INTERVAL, KeyKind, Keyboard, OUTPUT_CAPACITY, OUTPUT_TIMEOUT, PAUSE,
-        PROBE_LIMIT, Preedit, Reply, Types, Verdict, WAIT,
+        PROBE_LIMIT, Preedit, Reply, Tick, Types, Verdict, WAIT,
     },
     message::{Position, Seq, ToServer, ToTip, WINDOW},
     server::{BUSY_INTERVAL, Engine, Reaction, Schedule, Sessions},
@@ -131,7 +131,17 @@ struct Ime {
     composing: Rc<RefCell<Vec<KeyId>>>,
     /// 全局共享的中英文模式标志，模拟多 TIP 共享状态。
     english: Rc<Cell<bool>>,
+    /// 组合期间切换的模式仅持续到本次组合结束，模拟 Rime 的 `inline_ascii` 行为。
+    is_inline: bool,
     verdicts: Rc<RefCell<Verdicts>>,
+}
+
+impl Ime {
+    fn end_inline_mode(&mut self) {
+        if self.composing.borrow().is_empty() && mem::take(&mut self.is_inline) {
+            self.english.set(false);
+        }
+    }
 }
 
 impl Engine for Ime {
@@ -140,8 +150,13 @@ impl Engine for Ime {
     type Output = Output;
     type Composition = Composing;
 
+    fn is_release(action: &Action) -> bool {
+        matches!(action, Action::Release)
+    }
+
     fn reset(&mut self) {
         self.composing.borrow_mut().clear();
+        self.end_inline_mode();
     }
     fn mode(&self) -> bool {
         self.english.get()
@@ -153,13 +168,17 @@ impl Engine for Ime {
     }
 
     fn process(&mut self, action: Action) -> Reaction<Output> {
-        let composing = &mut *self.composing.borrow_mut();
+        let shared = self.composing.clone();
+        let composing = &mut *shared.borrow_mut();
         let before = composing.clone();
         let mut commit = Vec::new();
         let mut handled = true;
         match action {
             Action::Release => {}
-            Action::SetMode { english } => self.english.set(english),
+            Action::SetMode { english } => {
+                self.english.set(english);
+                self.is_inline = !composing.is_empty();
+            }
             Action::Click { picks: false } => {}
             Action::Click { picks: true } => commit = mem::take(composing),
             Action::Key(key) => {
@@ -192,13 +211,18 @@ impl Engine for Ime {
                 handled = fate != Fate::Refuse;
             }
         }
+        let preedit = preedit_of(composing);
+        let candidates_changed = *composing != before;
+        if composing.is_empty() && mem::take(&mut self.is_inline) {
+            self.english.set(false);
+        }
         Reaction {
             output: Reply {
                 handled,
                 commit: commit.iter().map(|&id| glyph(CONVERTED, id)).collect(),
-                preedit: preedit_of(composing),
+                preedit,
             },
-            candidates_changed: *composing != before,
+            candidates_changed,
         }
     }
 }
@@ -253,10 +277,12 @@ pub enum Step {
 }
 
 /// 向单端注入状态损坏，另一端无法直接感知。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Damage {
     /// TIP 状态机误判已断线，但底层管道仍保持连接（孤立连接）。
     Phase,
+    /// TIP 意外丢失了当前的 `preedit`，Server 端引擎仍在组合。
+    LostPreedit,
     /// Server 端引擎意外丢失了当前的 `composition`。
     LostView,
     /// Server 端引擎多出了 TIP 端不存在的 `composition`。
@@ -396,6 +422,14 @@ impl Desk {
         self.settle()
     }
 
+    /// 执行完给定步骤后，立即返回当前输入框已收到的按键编号，不等待 Server。
+    pub fn run_natively(mut self, steps: &[Step]) -> Result<Vec<KeyId>, TestCaseError> {
+        for &step in steps {
+            self.step(step)?;
+        }
+        Ok(all_ids(self.document()))
+    }
+
     /// 执行完给定步骤后，模拟 Server 与宿主同时完全停止响应，验证所有待处理按键均能在有限期限内结束。
     pub fn run_then_everything_hangs(mut self, steps: &[Step]) -> TestCaseResult {
         for &step in steps {
@@ -413,7 +447,7 @@ impl Desk {
             };
             prop_assert!(deadline <= limit && round < ENOUGH, "KeyBounded");
             self.now = self.now.max(deadline);
-            self.tick(&mut None);
+            self.tick(&mut None, false)?;
             self.system.clear();
         }
         Ok(())
@@ -481,6 +515,7 @@ impl Desk {
         self.clicked = true;
         match damage {
             Damage::Phase => self.keyboard.disconnected(),
+            Damage::LostPreedit => self.keyboard.forget_preedit(),
             Damage::Mode => self.step(Step::OtherTipMode)?,
             Damage::LostView => self.composing.borrow_mut().clear(),
             Damage::ExtraView => {
@@ -655,7 +690,7 @@ impl Desk {
             }
             Step::Elapse(time) => {
                 self.now += time;
-                self.tick(&mut None);
+                self.tick(&mut None, false)?;
                 let since = self.unanswered_since.unwrap_or(self.now);
                 prop_assert!(self.now < since + PROGRESS_LIMIT, "StallDetected");
             }
@@ -790,10 +825,7 @@ impl Desk {
         self.choose(key);
         let mut hand = Some(key);
         self.receive_all(&mut hand)?;
-        if writable && self.keyboard.is_output_overdue(self.now) {
-            self.grant()?;
-        }
-        self.tick(&mut hand);
+        self.tick(&mut hand, writable)?;
         let Some(key) = hand else {
             return Ok(());
         };
@@ -861,12 +893,20 @@ impl Desk {
         }
     }
 
-    fn tick(&mut self, hand: &mut Option<Key>) {
+    /// `writable` 表示宿主是否接受正文到期时的同步写入。
+    fn tick(&mut self, hand: &mut Option<Key>, writable: bool) -> TestCaseResult {
         let is_orphaned = self.connected && self.keyboard.is_orphaned(self.now);
         if is_orphaned || self.keyboard.is_stalled(self.now) {
             self.disconnect();
         }
-        if self.keyboard.tick(self.now, hand) {
+        let mut tried = None;
+        while let Tick::NeedsWrite(batch) = self.keyboard.tick(self.now, hand, tried) {
+            prop_assert_ne!(tried, Some(batch), "NothingLost");
+            tried = Some(batch);
+            if writable {
+                self.grant()?;
+                continue;
+            }
             let here = self.documents.len();
             let written = all_ids(self.document());
             let unsent = self.received.iter().filter(|&(id, &document)| {
@@ -878,6 +918,7 @@ impl Desk {
             });
             self.muted.extend(unsent.map(|(id, _)| id));
         }
+        Ok(())
     }
 
     fn after_callback(&mut self) {
@@ -983,6 +1024,8 @@ impl Desk {
         let Some((connection, work)) = self.schedule.pop() else {
             return;
         };
+        let mode = self.english.get();
+        let is_mode_settled = self.keyboard.is_mode_settled();
         let last_session = &mut self.last_session;
         let verdicts = self.verdicts.clone();
         let (current, english) = (&mut self.composing, self.english.clone());
@@ -992,10 +1035,16 @@ impl Desk {
             let ime = Ime {
                 composing: current.clone(),
                 english,
+                is_inline: false,
                 verdicts,
             };
             Some((*last_session, ime))
         });
+        // 注入的损坏会使 TIP 放弃旧会话，其中的输入仍可能改变共享模式
+        assert!(
+            self.damaged || !is_mode_settled || self.english.get() == mode,
+            "ModeSettled"
+        );
         if !self.connected || connection != self.connection {
             return;
         }
@@ -1166,7 +1215,7 @@ proptest! {
         }
         let press = |desk: &mut Desk, key| -> TestCaseResult {
             let mut hand = Some(key);
-            desk.tick(&mut hand);
+            desk.tick(&mut hand, false)?;
             if let Some(key) = hand {
                 let verdict = desk.keyboard.key_down(key, desk.now);
                 prop_assert_eq!(verdict, Verdict::Eat, "RepeatPreservesComposition");

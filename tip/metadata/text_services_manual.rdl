@@ -17,11 +17,14 @@ mod Windows {
             IS_ALPHANUMERIC_PIN_SET = 66,
         }
 
-        // InputScope.h is absent from the default Win32 metadata set.
-        // Only the first method is needed; its slot follows IUnknown.
+        // 测试宿主会向 TSF 返回这个接口，vtable 必须与 InputScope.h 一致。
         #[guid(0xfde1eaee_6924_4cdf_91e7_da38cff5559d)]
         interface ITfInputScope: IUnknown {
             fn GetInputScopes(&self, scopes: *mut *mut InputScopeManual, count: *mut u32) -> HRESULT;
+            fn GetPhrase(&self, phrases: *mut *mut BSTR, count: *mut u32) -> HRESULT;
+            fn GetRegularExpression(&self, expression: *mut BSTR) -> HRESULT;
+            fn GetSRGS(&self, srgs: *mut BSTR) -> HRESULT;
+            fn GetXML(&self, xml: *mut BSTR) -> HRESULT;
         }
 
         mod UI {

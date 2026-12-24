@@ -31,10 +31,25 @@ pub(super) enum Item<Key, Text> {
     },
 }
 
+/// 标识一次写入涵盖的正文，记录其中最后一项的序号。此后入队的正文尚未尝试写入，不能随之丢弃。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Batch(u64);
+
 #[derive(Clone, Debug)]
 struct Waiting<Key, Text> {
+    id: u64,
     item: Item<Key, Text>,
     since: Time,
+}
+
+impl<Key, Text> Waiting<Key, Text> {
+    fn deadline(&self) -> Time {
+        self.since.saturating_add(OUTPUT_TIMEOUT)
+    }
+
+    fn is_overdue(&self, now: Time) -> bool {
+        self.deadline() <= now
+    }
 }
 
 /// 记录宿主中已显示的 `preedit` 在组合状态结束后的处置方式，不受后续新组合状态影响。
@@ -53,6 +68,7 @@ pub(super) struct Outputs<Key, Text, Preedit> {
     shown: Option<Preedit>,
     residue: Option<Residue>,
     last_sent: u16,
+    pushed: u64,
 }
 
 impl<Key, Text, Preedit> Default for Outputs<Key, Text, Preedit> {
@@ -62,6 +78,7 @@ impl<Key, Text, Preedit> Default for Outputs<Key, Text, Preedit> {
             shown: None,
             residue: None,
             last_sent: 0,
+            pushed: 0,
         }
     }
 }
@@ -80,7 +97,12 @@ where
     }
 
     pub fn push(&mut self, item: Item<Key, Content>, now: Time) {
-        self.waiting.push_back(Waiting { item, since: now });
+        self.pushed = self.pushed.wrapping_add(1);
+        self.waiting.push_back(Waiting {
+            id: self.pushed,
+            item,
+            since: now,
+        });
     }
 
     /// 判断宿主中当前显示的内容是否需要通过编辑事务更新；`preedit` 为状态机期望显示的最新预编辑。
@@ -207,28 +229,43 @@ where
     }
 
     pub fn deadline(&self) -> Option<Time> {
-        self.waiting
-            .front()
-            .map(|front| front.since.saturating_add(OUTPUT_TIMEOUT))
+        self.waiting.front().map(Waiting::deadline)
     }
 
-    /// 丢弃所有已超过 [`OUTPUT_TIMEOUT`] 的队首输出项，返回其中是否包含被丢弃的文本。
-    pub fn expire(&mut self, now: Time) -> bool {
+    /// 丢弃已超过 [`OUTPUT_TIMEOUT`] 的队首输出项，返回其中是否包含被丢弃的文本。
+    ///
+    /// 只丢弃 `tried` 涵盖的正文；尚未尝试写入的留在队首，由 [`Self::overdue_text`] 给出。
+    pub fn expire(&mut self, now: Time, tried: Option<Batch>) -> bool {
         let mut refused = false;
-        while self.deadline().is_some_and(|deadline| deadline <= now) {
-            let Some(expired) = self.waiting.pop_front() else {
-                break;
-            };
-            let Item::Text { keeps_shown, .. } = expired.item else {
-                continue;
-            };
-            refused = true;
+        while let Some(front) = self.waiting.front()
+            && front.is_overdue(now)
+        {
+            let mut keeps_raw = false;
+            if let Item::Text { keeps_shown, .. } = &front.item {
+                if tried.is_none_or(|Batch(last)| front.id > last) {
+                    break;
+                }
+                refused = true;
+                keeps_raw = *keeps_shown;
+            }
+            self.waiting.pop_front();
             // 超时文本不再提交，也不能改写为其他内容；后续仅处理宿主中原本已显示的 preedit
-            if keeps_shown {
+            if keeps_raw {
                 self.drop_queued_raw();
             }
         }
         refused
+    }
+
+    /// 队首已到期、丢弃前须先尝试写入的正文。连续的正文会一次写入，因此涵盖到其中最后一项。
+    pub fn overdue_text(&self, now: Time) -> Option<Batch> {
+        let is_text = |waiting: &&Waiting<Key, Content>| matches!(waiting.item, Item::Text { .. });
+        self.waiting
+            .front()
+            .filter(is_text)
+            .filter(|front| front.is_overdue(now))?;
+        let last = self.waiting.iter().take_while(is_text).last()?;
+        Some(Batch(last.id))
     }
 
     /// 排队的原始输入可能包含未显示的后续按键，丢弃时只留下原范围的内容。
@@ -262,3 +299,58 @@ where
 
 #[cfg(test)]
 mod refinement;
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use proptest::prelude::*;
+    use std::string::String;
+
+    proptest! {
+        /// 任意调度下，正文在丢弃前都至少尝试写入过一次。
+        #[test]
+        fn text_is_tried_before_it_is_dropped(
+            rounds in prop::collection::vec(
+                (prop::collection::vec(any::<bool>(), 0..4), 0..3u32, any::<bool>()),
+                1..8,
+            ),
+        ) {
+            let mut outputs = Outputs::<char, String, String>::default();
+            let mut names = 'a'..;
+            let mut expected = String::new();
+            let mut kept = String::new();
+            let mut now = Time::ZERO;
+            let mut tried = None;
+            for (items, elapsed, accepts) in rounds {
+                for (is_text, name) in items.into_iter().zip(&mut names) {
+                    let item = if is_text {
+                        expected.push(name);
+                        Item::Text { text: name.into(), keeps_shown: false }
+                    } else {
+                        Item::Key(name)
+                    };
+                    outputs.push(item, now);
+                }
+                now += OUTPUT_TIMEOUT / 2 * elapsed;
+                outputs.expire(now, tried);
+                let batch = outputs.overdue_text(now);
+                if batch.is_some() {
+                    prop_assert_ne!(tried, batch);
+                    kept += &outputs.clone().take_text();
+                    if accepts {
+                        outputs.take_text();
+                    }
+                }
+                tried = batch;
+            }
+            for waiting in &outputs.waiting {
+                if let Item::Text { text, .. } = &waiting.item {
+                    kept += text;
+                }
+            }
+            prop_assert!(expected.chars().all(|name| kept.contains(name)));
+        }
+    }
+}

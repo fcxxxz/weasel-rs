@@ -6,7 +6,6 @@
 
 use std::{
     io,
-    os::windows::io::AsRawHandle,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -32,9 +31,9 @@ use weasel_common::{
 use weasel_ipc_core::message::WINDOW;
 
 use crate::{
-    bindings::{HANDLE, HWND, LPARAM, PostMessageW, WAIT_OBJECT_0, WPARAM, WaitForSingleObject},
+    bindings::{HWND, LPARAM, PostMessageW, WPARAM},
     boundary,
-    module::ModuleLease,
+    module::{self, ModuleLease},
     queue::Queue,
     rpc_diagnostics::report,
     update_window::UPDATE_MESSAGE,
@@ -51,6 +50,8 @@ const DELIVERY_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// 不限流会导致宿主线程长期处理窗口消息而无法响应按键。
 const DELIVERY_PERIOD: Duration = Duration::from_millis(50);
 const STOP_TIMEOUT_MS: u32 = 100;
+/// 停止后发送剩余帧的时限，须小于 [`STOP_TIMEOUT_MS`]。
+const FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// 收发队列容量：除在途输入窗口外，还需为 Attach、Sync、Detach 及诊断类消息预留空间。
 const QUEUE_CAPACITY: usize = 2 * WINDOW;
@@ -222,15 +223,10 @@ impl Drop for Link {
         let Some(thread) = self.thread.take() else {
             return;
         };
-        // 不使用 `JoinHandle::is_finished`，因为它在操作系统线程完全终止前就可能返回 true；这里直接等待线程内核句柄
-        let ended = unsafe {
-            WaitForSingleObject(HANDLE(thread.as_raw_handle()), STOP_TIMEOUT_MS)
-                == WAIT_OBJECT_0 as u32
-        };
-        if ended {
+        if module::has_ended(&thread, STOP_TIMEOUT_MS) {
             let _ = thread.join();
-        } else {
-            std::mem::forget(self.module.take());
+        } else if let Some(lease) = self.module.take() {
+            module::retire(thread, lease);
         }
     }
 }
@@ -304,7 +300,19 @@ impl Worker {
             .build();
         match runtime {
             Ok(runtime) => {
-                let Stopped = runtime.block_on(self.keep_connected());
+                let mut wanted = self.wanted.clone();
+                // 若 `Connected` 在清空收件箱后才入队，其 sender 会保活连接，因此超时后直接退出
+                let expired = async {
+                    while wanted.changed().await.is_ok() {}
+                    tokio::time::sleep(FLUSH_TIMEOUT).await;
+                    Stopped
+                };
+                let Stopped = runtime.block_on(async {
+                    tokio::select! {
+                        stopped = self.keep_connected() => stopped,
+                        stopped = expired => stopped,
+                    }
+                });
             }
             Err(error) => report("runtime-start", Some(&self.pipe_name), error),
         }
@@ -497,7 +505,11 @@ mod tests {
         }
 
         fn receive(&self, pipe: &mut NamedPipeServer) -> Option<ClientFrame> {
-            let bytes = self.runtime.block_on(data_frame::read(pipe)).ok()??;
+            let bytes = self
+                .runtime
+                .block_on(async { timeout(LIMIT, data_frame::read(pipe)).await })
+                .expect("读取超时")
+                .ok()??;
             Some(ClientFrame::decode(bytes.as_slice()).unwrap())
         }
     }
@@ -563,6 +575,20 @@ mod tests {
         let received = server.receive(&mut pipe).and_then(|frame| frame.body);
         assert!(matches!(received, Some(Body::Detach(_))));
         assert!(server.receive(&mut pipe).is_none());
+    }
+
+    #[test]
+    fn a_connection_delivered_too_late_does_not_keep_the_thread_alive() {
+        let server = Server::new("late");
+        let link = server.link();
+        link.set_wanted(true);
+        let mut pipe = server.accept();
+        assert!(link.inbox().wait_until(Instant::now() + LIMIT));
+        let late = link.inbox.deliveries.pop();
+        assert!(matches!(late, Some(Delivery::Connected(_))));
+        drop(link);
+        assert!(server.receive(&mut pipe).is_none());
+        drop(late);
     }
 
     #[test]

@@ -15,6 +15,9 @@ mod state;
 mod theme_adapter;
 mod theme_dll;
 mod ui_runtime;
+mod watchdog;
+
+const EXIT_FAILURE: u32 = 1;
 
 /// 解析启动参数、取得模式专属进程实例并运行预览或实时渲染服务。
 fn main() {
@@ -49,7 +52,8 @@ fn main() {
     };
     if let Err(error) = result {
         diagnostics::record(format_args!("{error}"));
-        std::process::exit(1);
+        // 跳过 DLL 清理直接退出，避免被卡住的 UI 线程阻塞
+        watchdog::terminate(EXIT_FAILURE);
     }
     diagnostics::record(format_args!("stopped"));
 }

@@ -5,6 +5,8 @@
 use super::*;
 use crate::rpc_diagnostics::report;
 use crate::session::Preedit;
+use lifecycle::Raised;
+use secure_input::Decision;
 use weasel_ipc_core::keyboard::Edit;
 
 /// 已退出输入焦点或已移出光标区域的残留 composition，等待宿主批准 edit session 后收尾。
@@ -45,10 +47,7 @@ impl TextService {
         {
             return Ok(());
         }
-        let work = edit_session::Work::Scheduled {
-            state: state.clone(),
-            visit: state.visit.load(Ordering::Acquire),
-        };
+        let work = edit_session::Work::Scheduled(self.visit(state));
         self.run_edit(state, work, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, owner)
     }
 
@@ -57,10 +56,7 @@ impl TextService {
         if !self.lock(&self.session)?.needs_edit() {
             return Ok(());
         }
-        let work = edit_session::Work::Immediate {
-            state: state.clone(),
-            visit: state.visit.load(Ordering::Acquire),
-        };
+        let work = edit_session::Work::Immediate(self.visit(state));
         self.run_edit(state, work, TF_ES_SYNC | TF_ES_READWRITE, owner)
     }
 
@@ -70,10 +66,7 @@ impl TextService {
         {
             return Ok(());
         }
-        let work = edit_session::Work::RememberCaret {
-            state: state.clone(),
-            visit: state.visit.load(Ordering::Acquire),
-        };
+        let work = edit_session::Work::RememberCaret(self.visit(state));
         self.run_edit(state, work, TF_ES_ASYNCDONTCARE | TF_ES_READ, owner)
     }
 
@@ -85,9 +78,15 @@ impl TextService {
         flags: u32,
         owner: &IUnknown,
     ) -> Result<()> {
-        // 即使没有可用的 client ID，也由 HostEdit::drop 归还排队名额。
-        let session: ITfEditSession = edit_session::HostEdit::new(self, work, owner).into();
-        let Some(tid) = *self.lock(&self.keystroke_client_id)? else {
+        // 未能提交时由 `HostEdit::drop` 清除排队标记
+        let edit = edit_session::HostEdit::new(self, work, owner);
+        if !edit.is_permitted() {
+            report("edit-request", None, "too many live edit sessions");
+            return Ok(());
+        }
+        let edit = windows_core::ComObject::new(edit);
+        let session: ITfEditSession = edit.to_interface();
+        let Some(tid) = self.client_id()? else {
             return Ok(());
         };
         #[cfg(test)]
@@ -95,48 +94,33 @@ impl TextService {
         let requested = unsafe { state.context.RequestEditSession(tid, &session, flags) };
         if let Err(error) = requested.and_then(|result| result.ok()) {
             report("edit-request", None, error);
+            edit.withdraw();
         }
         Ok(())
     }
 
     /// 在宿主批准的 edit session 回调中，将队列中的编辑操作写入文档。
-    pub(super) fn write(
-        &self,
-        state: &Arc<ContextState>,
-        ec: TfEditCookie,
-        owner: &IUnknown,
-        visit: u64,
-        generation: u64,
-    ) -> Result<()> {
-        if !state.is_same_visit(visit) || !self.is_focused(state)? {
+    pub(super) fn write(&self, visit: &Visit, ec: TfEditCookie, owner: &IUnknown) -> Result<()> {
+        let state = &visit.state;
+        if !self.is_current(visit)? {
             return Ok(());
         }
-        let moved = self.caret_moved(state, ec)?;
-        if !state.is_same_visit(visit) {
+        if self.caret_moved(state, ec)? {
+            return self.leave(visit, Uncommitted::Keep);
+        }
+        if self.lock(&self.session)?.needs_edit() && !self.admits_text(visit, ec)? {
             return Ok(());
-        }
-        if moved {
-            return self.leave(Uncommitted::Keep);
-        }
-        if self.lock(&self.session)?.needs_edit() {
-            let accepts = self.accepts_output(state, ec)?;
-            if !state.is_same_visit(visit) {
-                return Ok(());
-            }
-            if !accepts {
-                return self.leave(Uncommitted::Discard);
-            }
         }
         self.finish_leftovers_of(state, ec)?;
-        if !state.is_same_visit(visit) || !self.lock(&self.session)?.needs_edit() {
+        if !self.is_current(visit)? || !self.lock(&self.session)?.needs_edit() {
             return Ok(());
         }
         let shows_preedit = self.lock(&state.composition)?.is_some();
         if !shows_preedit {
             // StartComposition 可被宿主拒绝，成功前不能从输出队列取走文本。
-            state.editing.store(true, Ordering::Release);
-            let started = self.composition(state, ec, owner);
-            state.editing.store(false, Ordering::Release);
+            let editing = Raised::new(&state.editing);
+            let started = self.composition(visit, None, ec, owner);
+            drop(editing);
             if let Err(error) = started {
                 // 连续拒绝时只主动重试一次，后续由新输入或协议超时驱动。
                 if !state.start_refused.swap(true, Ordering::AcqRel) {
@@ -146,74 +130,87 @@ impl TextService {
             }
             state.start_refused.store(false, Ordering::Release);
         }
-        // StartComposition 期间可能发生重入，取走待写输出前重新确认服务、焦点和 composition 仍有效。
-        if !self.activated.load(Ordering::Acquire)
-            || self.generation.load(Ordering::Acquire) != generation
-            || !state.is_same_visit(visit)
-            || !self.is_focused(state)?
-            || self.lock(&state.composition)?.is_none()
-        {
+        // StartComposition 期间可能发生重入，取走待写输出前须重新确认
+        if !self.admits_text(visit, ec)? || self.lock(&state.composition)?.is_none() {
             return Ok(());
         }
         let Some(edit) = self.lock(&self.session)?.edit() else {
             return Ok(());
         };
-        state.editing.store(true, Ordering::Release);
-        let written = self.apply(state, edit, ec, owner, shows_preedit, visit);
-        if state.is_same_visit(visit) {
+        let editing = Raised::new(&state.editing);
+        let written = self.apply(visit, edit, ec, owner, shows_preedit);
+        if visit.is_same() {
             let _ = self.remember_caret(state, ec);
         }
-        state.editing.store(false, Ordering::Release);
+        drop(editing);
         if let Err(error) = written {
             // 写入中途失败时无法确定宿主实际接收了多少字符，放弃重试以免造成文本重复
             report("edit-write", None, error);
-            if state.is_same_visit(visit) {
-                self.leave(Uncommitted::Deleted)?;
-            }
+            self.leave(visit, Uncommitted::Deleted)?;
         }
         Ok(())
     }
 
+    /// 检查当前输入能否继续写入；若输入框已禁止 Rime，则丢弃未写入内容。
+    fn admits_text(&self, visit: &Visit, ec: TfEditCookie) -> Result<bool> {
+        match self.decide_writing(visit, ec)? {
+            Decision::Allow { .. } => Ok(true),
+            Decision::Obsolete => Ok(false),
+            Decision::Bypass | Decision::Unconfirmed => {
+                self.leave(visit, Uncommitted::Discard)?;
+                Ok(false)
+            }
+        }
+    }
+
     fn apply(
         &self,
-        state: &Arc<ContextState>,
+        visit: &Visit,
         edit: Edit<String, Preedit>,
         ec: TfEditCookie,
         owner: &IUnknown,
         shows_preedit: bool,
-        visit: u64,
     ) -> Result<()> {
+        let state = &visit.state;
+        let mut end = None;
         if !edit.text.is_empty() || edit.preedit.is_none() {
-            let moved_caret = self.commit(state, &edit.text, ec, shows_preedit)?;
-            if let Err(error) = moved_caret {
-                // 上屏后光标没移到文本末尾；如果后面还要写 preedit，继续写入会错位
-                if edit.preedit.is_some() {
-                    return Err(error);
-                }
-                report("commit-caret", None, error);
-            }
+            end = self.commit(visit, &edit.text, ec, shows_preedit)?;
         }
-        // commit 中的 SetSelection 等调用可能重入并切换焦点。
-        if let Some(preedit) = edit.preedit
-            && state.is_same_visit(visit)
-        {
-            let active = match self.composition(state, ec, owner) {
-                Ok(active) => active,
-                Err(error) => {
-                    // 正文已提交，重建 composition 失败只能重试新 preedit。
-                    if state.is_same_visit(visit) {
-                        self.lock(&self.session)?.preedit_refused();
-                        // 本次写入结束时会唤醒更新窗口触发一次重试，提前置位避免持续拒绝时反复自旋。
-                        state.start_refused.store(true, Ordering::Release);
-                        report("preedit-start", None, error);
+        let Some(preedit) = edit.preedit else {
+            return Ok(());
+        };
+        if !self.admits_text(visit, ec)? {
+            return Ok(());
+        }
+        let active = match self.composition(visit, end.as_ref(), ec, owner) {
+            Ok(active) => active,
+            Err(error) => {
+                // 正文已提交，重建 composition 失败只能重试新 preedit。
+                if self.is_current(visit)? {
+                    self.lock(&self.session)?.preedit_refused();
+                    // 本次写入结束时会唤醒更新窗口触发一次重试，提前置位避免持续拒绝时反复自旋。
+                    state.start_refused.store(true, Ordering::Release);
+                    report("preedit-start", None, error);
+                    // 重试时从选区开始，而 `EndComposition` 期间宿主可能已改变选区
+                    if let Some(end) = &end
+                        && let Err(error) = set_selection(&state.context, ec, end, 0)
+                    {
+                        report("preedit-caret", None, error);
+                        let stays = matches!(
+                            selection(&state.context, ec),
+                            Ok(Some((selected, _))) if !is_outside(&selected, end, ec)?
+                        );
+                        if !stays {
+                            self.leave(visit, Uncommitted::Discard)?;
+                        }
                     }
-                    return Ok(());
                 }
-            };
-            self.show(state, &preedit, ec, &active)?;
-            // 此时若暂时无法获取文本几何，后续收到 TSF 布局变更通知时会再次查询
-            let _ = self.request_composition_layout(state);
-        }
+                return Ok(());
+            }
+        };
+        self.show(visit, &preedit, ec, &active)?;
+        // 此时若暂时无法获取文本几何，后续收到 TSF 布局变更通知时会再次查询
+        let _ = self.request_composition_layout(state);
         Ok(())
     }
 
@@ -223,15 +220,18 @@ impl TextService {
     /// 部分通过 IMM32 兼容层接入的宿主（例如 WezTerm）仅将 composition 结束时的文本视为正常上屏内容，
     /// 若直接插入文本，它们会将其误当作普通键盘按键处理。
     ///
-    /// 返回值区分两种失败：外层 `Err` 表示文本未写入，内层 `Err` 表示文本已写入但移动光标失败。
+    /// 返回正文末尾的位置；正文因输入框禁止 Rime 而放弃时返回 `None`。
     /// 无论哪一步出错，composition 都会尝试结束，失败时转入待收尾队列。
+    ///
+    /// 写入前输入框变为禁止 Rime 时丢弃 `text`，并退出当前输入。
     fn commit(
         &self,
-        state: &Arc<ContextState>,
+        visit: &Visit,
         text: &str,
         ec: TfEditCookie,
         shows_preedit: bool,
-    ) -> Result<Result<()>> {
+    ) -> Result<Option<ITfRange>> {
+        let state = &visit.state;
         self.lock(&state.layout)?.clear_point_anchor();
         // 提前清空本地 composition 引用，避免写入过程中宿主触发 OnCompositionTerminated 造成重复收尾
         let composition = self
@@ -245,16 +245,18 @@ impl TextService {
             attempts: 0,
             is_requested: false,
         };
-        let written = self.settle_text(&mut leftover, ec, shows_preedit);
-        let moved_caret = written
-            .as_ref()
-            .map(|range| {
+        let written = self.settle_text(&mut leftover, ec, shows_preedit, Some(visit));
+        let end = written.and_then(|range| {
+            if let Some(range) = &range {
                 collapse_end(range, ec)?;
-                set_selection(&state.context, ec, range, 0)
-            })
-            .unwrap_or(Ok(()));
+                if let Err(error) = set_selection(&state.context, ec, range, 0) {
+                    report("commit-caret", None, error);
+                }
+            }
+            Ok(range)
+        });
         self.end(leftover, ec)?;
-        written.map(|_| moved_caret)
+        end
     }
 
     /// 将 `leftover.text` 写入 composition 范围；为 `None` 时仅清除显示属性。
@@ -263,19 +265,31 @@ impl TextService {
     /// `leftover.text` 置为空串，留待后续重试继续清空。
     ///
     /// `shows_preedit` 为 `false` 表示 composition 刚为上屏而创建，其范围仍是用户原先选中的文字，此时不清空。
+    ///
+    /// 写入新正文时传入 `visit`，写入前会再次确认输入框允许 Rime（焦点已离开时仍写入原 composition）；
+    /// 仅恢复原始输入的残留 composition 传 `None`。
+    ///
+    /// 返回写入正文的范围；无正文或被禁止时返回 `None`。
     fn settle_text(
         &self,
         leftover: &mut Leftover,
         ec: TfEditCookie,
         shows_preedit: bool,
-    ) -> Result<ITfRange> {
-        let text = leftover.text.take();
+        visit: Option<&Visit>,
+    ) -> Result<Option<ITfRange>> {
+        let mut text = leftover.text.take();
         // 后续任一步骤失败时，重试只负责清空范围，不再重发原文本
         leftover.text = (shows_preedit && text.is_some()).then(String::new);
         let range = unsafe { leftover.composition.GetRange()? };
         self.clear_display_attribute_best_effort(&leftover.state.context, ec, &range);
-        if let Some(text) = text
-            && let Err(error) = set_range_text(&range, ec, &text)
+        if let Some(visit) = visit
+            && let Decision::Bypass | Decision::Unconfirmed = self.decide_writing(visit, ec)?
+        {
+            self.leave(visit, Uncommitted::Discard)?;
+            text = None;
+        }
+        if let Some(text) = &text
+            && let Err(error) = set_range_text(&range, ec, text)
         {
             if shows_preedit && set_range_text(&range, ec, "").is_ok() {
                 leftover.text = None;
@@ -283,7 +297,7 @@ impl TextService {
             return Err(error);
         }
         leftover.text = None;
-        Ok(range)
+        Ok(text.map(|_| range))
     }
 
     /// 结束 composition；若仍有文本待清空或宿主拒绝结束，则放回队列稍后重试，达到次数上限后放弃。
@@ -305,13 +319,17 @@ impl TextService {
     /// 在当前 composition 中显示 `preedit`，设置显示属性和光标位置。
     fn show(
         &self,
-        state: &ContextState,
+        visit: &Visit,
         preedit: &Preedit,
         ec: TfEditCookie,
         active: &ITfComposition,
     ) -> Result<()> {
+        let state = &visit.state;
         let context = &state.context;
         let range = unsafe { active.GetRange()? };
+        if !self.admits_text(visit, ec)? {
+            return Ok(());
+        }
         state
             .shows_text
             .store(!preedit.text.is_empty(), Ordering::Release);
@@ -320,47 +338,58 @@ impl TextService {
         set_selection(context, ec, &range, preedit.cursor_utf16)
     }
 
-    /// 获取当前活跃的 composition；若尚不存在，则在当前插入点新建一个。
+    /// 获取当前活跃的 composition；若尚不存在，则在 `position` 新建一个，默认为当前选区。
+    ///
+    /// 上屏后接着显示 preedit 时须指定正文末尾：`EndComposition` 期间宿主可能改变选区。
     fn composition(
         &self,
-        state: &ContextState,
+        visit: &Visit,
+        position: Option<&ITfRange>,
         ec: TfEditCookie,
         owner: &IUnknown,
     ) -> Result<ITfComposition> {
+        let state = &visit.state;
         if let Some(active) = self.lock(&state.composition)?.clone() {
             return Ok(active);
         }
-        let visit = state.visit.load(Ordering::Acquire);
-        let insert: ITfInsertAtSelection = state.context.cast()?;
-        let range = unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, ptr::null(), 0)? };
+        let range = if let Some(position) = position {
+            position.clone()
+        } else {
+            let insert: ITfInsertAtSelection = state.context.cast()?;
+            unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, ptr::null(), 0)? }
+        };
         let compositions: ITfContextComposition = state.context.cast()?;
         let sink: ITfCompositionSink = owner.cast()?;
         let started = unsafe { compositions.StartComposition(ec, &range, &sink)? };
         // StartComposition 期间宿主可能重入并切换焦点，若 visit 已变化则立即结束新建的 composition。
-        if !state.is_same_visit(visit) {
+        if !visit.is_same() {
             let _ = unsafe { started.EndComposition(ec) };
             return Err(Error::from_hresult(boundary::E_PENDING));
         }
-        *self.lock(&state.composition)? = Some(started.clone());
+        let previous = self.lock(&state.composition)?.replace(started.clone());
+        drop(previous);
         self.lock(&state.layout)?.clear_point_anchor();
         Ok(started)
     }
 
     // ------------------------------------------------------------ 退出 composition
 
-    /// 退出当前上下文的输入状态，并将残留的 composition 放入待收尾队列。
+    /// 退出 `state` 的输入状态，并将残留的 composition 放入待收尾队列。
     ///
+    /// 若重入导致焦点已切换，不做任何事。
     /// 实际的结束操作延迟到 [`Self::finish_leftovers`] 执行，因为部分调用方（如 `OnEndEdit`）无权直接请求新的 edit session。
-    pub(super) fn leave(&self, uncommitted: Uncommitted) -> Result<()> {
+    pub(super) fn leave(&self, visit: &Visit, uncommitted: Uncommitted) -> Result<()> {
+        let state = &visit.state;
+        // 停用和移除 context 时也要退出，因此不要求 context 仍存活
+        if !self.is_focused(state)? || state.visit.load(Ordering::Acquire) != visit.number {
+            return Ok(());
+        }
         let text = self
             .lock(&self.session)?
             .leave(uncommitted == Uncommitted::Terminated);
-        let Some(state) = self.focused_state()? else {
-            return Ok(());
-        };
         state.visit.fetch_add(1, Ordering::AcqRel);
         state.start_refused.store(false, Ordering::Release);
-        state.secure_field_stale.store(true, Ordering::Release);
+        state.expire_secure_field();
         self.lock(&state.layout)?.clear_point_anchor();
         self.lock(&state.layout)?.cancel_indicator();
         let composition = self.lock(&state.composition)?.take();
@@ -368,7 +397,7 @@ impl TextService {
             let text =
                 text.filter(|_| matches!(uncommitted, Uncommitted::Keep | Uncommitted::Terminated));
             self.keep_leftover(Leftover {
-                state,
+                state: state.clone(),
                 composition,
                 text,
                 attempts: 0,
@@ -393,10 +422,19 @@ impl TextService {
 
     /// 从待收尾队列中取出对应的 `Leftover`；若已处理则返回 `None`。
     pub(super) fn take_leftover(&self, composition: &ITfComposition) -> Result<Option<Leftover>> {
+        // 比较 COM 身份需要调用 `QueryInterface`，不能在持锁时进行
+        let known: Vec<_> = self
+            .lock(&self.leftovers)?
+            .iter()
+            .map(|leftover| leftover.composition.clone())
+            .collect();
+        let Some(found) = known.into_iter().find(|known| known == composition) else {
+            return Ok(None);
+        };
         let mut leftovers = self.lock(&self.leftovers)?;
         let index = leftovers
             .iter()
-            .position(|leftover| leftover.composition == *composition);
+            .position(|leftover| leftover.composition.as_raw() == found.as_raw());
         Ok(index.map(|index| leftovers.remove(index)))
     }
 
@@ -404,19 +442,28 @@ impl TextService {
     ///
     /// 条目在真正结束前保留在队列里，这样即使请求被拒或宿主提前终止 composition 也能找回并处理。
     pub(super) fn finish_leftovers(&self, owner: &IUnknown) -> Result<()> {
-        if self.lock(&self.keystroke_client_id)?.is_none() {
+        if self.client_id()?.is_none() {
             return Ok(());
         }
         let requests: Vec<_> = self
             .lock(&self.leftovers)?
-            .iter_mut()
+            .iter()
             .filter(|leftover| !leftover.is_requested)
-            .map(|leftover| {
-                leftover.is_requested = true;
-                (leftover.state.clone(), leftover.composition.clone())
-            })
+            .map(|leftover| (leftover.state.clone(), leftover.composition.clone()))
             .collect();
         for (state, composition) in requests {
+            // 逐项标记：前一项的请求可能出错返回，也可能重入并处理掉后面的条目
+            let is_marked = self
+                .lock(&self.leftovers)?
+                .iter_mut()
+                .find(|leftover| {
+                    !leftover.is_requested && leftover.composition.as_raw() == composition.as_raw()
+                })
+                .map(|leftover| leftover.is_requested = true)
+                .is_some();
+            if !is_marked {
+                continue;
+            }
             let work = edit_session::Work::Finish(composition);
             self.run_edit(&state, work, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, owner)?;
         }
@@ -451,7 +498,7 @@ impl TextService {
             .extract_if(.., |leftover| leftover.state.id == state.id)
             .collect();
         for leftover in leftovers {
-            if let Err(error) = self.finish(leftover, ec, false) {
+            if let Err(error) = self.finish(leftover, ec, false, None) {
                 report("edit-finish", None, error);
             }
         }
@@ -459,11 +506,14 @@ impl TextService {
     }
 
     /// 在 edit session 中收尾一个残留的 composition，同时尽量保持用户当前的选区不变。
+    ///
+    /// `visit` 含义见 [`Self::settle_text`]。
     pub(super) fn finish(
         &self,
         mut leftover: Leftover,
         ec: TfEditCookie,
         ended_by_host: bool,
+        visit: Option<&Visit>,
     ) -> Result<()> {
         leftover.attempts = leftover.attempts.saturating_add(1);
         leftover.is_requested = false;
@@ -474,7 +524,7 @@ impl TextService {
         if is_deleted.unwrap_or(false) {
             leftover.text = None;
         }
-        let written = self.settle_text(&mut leftover, ec, true);
+        let written = self.settle_text(&mut leftover, ec, true, visit);
         if !ended_by_host {
             self.end(leftover, ec)?;
         }
@@ -489,6 +539,7 @@ impl TextService {
     /// 利用正向 gravity（`TF_GRAVITY_FORWARD`），宿主在原插入点处追加文字（例如执行先前放行的 Enter）时，
     /// 旧标记会随插入文本向后移动，因此不会被误判为用户移动了光标。
     pub(super) fn remember_caret(&self, state: &ContextState, ec: TfEditCookie) -> Result<bool> {
+        let visit = state.visit.load(Ordering::Acquire);
         let Some((caret, _)) = selection(&state.context, ec)? else {
             return Ok(false);
         };
@@ -500,6 +551,9 @@ impl TextService {
             )
         }
         .ok()?;
+        if !state.is_same_visit(visit) {
+            return Ok(false);
+        }
         let previous = self.lock(&state.caret)?.replace(caret.clone());
         match previous {
             Some(previous) => {

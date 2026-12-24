@@ -9,17 +9,17 @@ use key_event::KeyCallback;
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     /// 接受 TSF 激活请求，并在 COM 边界内完成线程管理器订阅及初始状态同步。
     fn Activate(&self, ptim: Ref<'_, ITfThreadMgr>, tid: TfClientId) -> Result<()> {
-        boundary::guard(Some(&self.faulted), || {
-            self.activate_tsf(ptim, tid, self.to_interface(), false)
-        })
+        boundary::guard(Some(&self.faulted), || self.activate_tsf(ptim, tid, false))
     }
 
     /// 停用 TIP：返回前必须先释放线程管理器，其余清理若遇重入则延后到更新窗口重试。
     fn Deactivate(&self) -> Result<()> {
         boundary::guard(None, || {
+            // 以下收尾也会调用宿主，返回前不接受重新激活
+            let _deactivating = lifecycle::Raised::new(&self.deactivating);
             // 停用前尽力将当前未提交的 preedit 文本保留在输入框中，即使失败也不阻塞停用流程
             let owner = self.to_interface();
-            let _ = self.focus_context(None, &owner);
+            let _ = self.focus_context(None, self.focus_serial(), &owner);
             let _ = self.finish_leftovers(&owner);
             self.deactivate_internal();
             Ok(())
@@ -31,12 +31,7 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
     /// 处理带安全模式标志的 TSF 激活请求。
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: TfClientId, dwflags: u32) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
-            self.activate_tsf(
-                ptim,
-                tid,
-                self.to_interface(),
-                dwflags & TF_TMF_SECUREMODE as u32 != 0,
-            )
+            self.activate_tsf(ptim, tid, dwflags & TF_TMF_SECUREMODE as u32 != 0)
         })
     }
 }
@@ -69,14 +64,15 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         _pdimprevfocus: Ref<'_, ITfDocumentMgr>,
     ) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
-            self.focus_document(pdimfocus.to_owned(), &self.to_interface())
+            let focus = self.notice_focus();
+            self.focus_document(pdimfocus.to_owned(), focus, &self.to_interface())
         })
     }
 
     /// 压栈时只订阅取得焦点的栈顶 context。
     fn OnPushContext(&self, _pic: Ref<'_, ITfContext>) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
-            self.follow_focus(&self.to_interface())
+            self.follow_focus(self.focus_serial(), &self.to_interface())
         })
     }
 
@@ -87,12 +83,10 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 && let Some(state) = self.find_context(&context)?
             {
                 let owner = self.to_interface();
-                let focused = self.is_focused(&state)?;
-                self.remove_context(&state, &owner)?;
-                if focused {
+                if let Some(focus) = self.remove_context(&state, &owner)? {
                     // OnPopContext 期间 GetTop 仍可能返回出栈对象；TSF 栈最多两层，只有栈底可能保留。
                     let base = unsafe { context.GetDocumentMgr().and_then(|doc| doc.GetBase()) };
-                    self.focus_top(base.ok().filter(|base| *base != context), &owner)?;
+                    self.focus_top(base.ok().filter(|base| *base != context), focus, &owner)?;
                 }
             }
             Ok(())
@@ -244,7 +238,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     /// TSF 线程获得焦点后重新查询其焦点文档和顶层上下文。
     fn OnSetThreadFocus(&self) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
-            self.follow_focus(&self.to_interface())
+            self.follow_focus(self.notice_focus(), &self.to_interface())
         })
     }
 
@@ -252,7 +246,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnKillThreadFocus(&self) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
             self.lock(&self.tested_key)?.take();
-            self.focus_context(None, &self.to_interface())?;
+            self.focus_context(None, self.notice_focus(), &self.to_interface())?;
             Ok(())
         })
     }

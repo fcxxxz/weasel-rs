@@ -40,7 +40,8 @@ pub struct TipId(pub [u8; ID_LENGTH]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    Chinese,
+    /// 由 Rime 方案转换按键，不限于中文；对应 `TF_CONVERSIONMODE_NATIVE`。
+    Native,
     Ascii,
 }
 
@@ -80,7 +81,7 @@ impl Mode {
         if ascii_mode {
             Self::Ascii
         } else {
-            Self::Chinese
+            Self::Native
         }
     }
 

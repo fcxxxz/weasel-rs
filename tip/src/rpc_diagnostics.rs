@@ -2,7 +2,19 @@
 //!
 //! 行缓冲区固定为 UTF-16 容量，禁止记录按键、预编辑和提交文本；诊断格式化和写出均有界，
 //! 避免连接失败路径意外暴露用户输入或分配无界缓冲区。
-use std::fmt::{self, Write};
+use std::{
+    fmt::{self, Write},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+/// 等待写出的诊断行数上限，超出后丢弃新行。
+const MAX_PENDING: usize = 32;
+
+static PENDING: Mutex<Vec<DebugLine>> = Mutex::new(Vec::new());
+static WRITING: AtomicBool = AtomicBool::new(false);
 
 struct DebugLine {
     /// 留出终止 NUL 的固定容量缓冲区。
@@ -15,6 +27,13 @@ impl Default for DebugLine {
         Self {
             units: [0; 1024],
             len: 0,
+        }
+    }
+}
+impl DebugLine {
+    fn write(&self) {
+        unsafe {
+            crate::bindings::OutputDebugStringW(windows_strings::PCWSTR(self.units.as_ptr()));
         }
     }
 }
@@ -39,10 +58,48 @@ impl Write for DebugLine {
     }
 }
 
-/// 输出 RPC 连接阶段、错误及可选管道名，不包含输入事件或编辑文本。
+/// 异步输出诊断行；队列满或锁争用时丢弃。
 ///
-/// 即使格式化超出固定容量，也只输出已安全编码的前缀；缓冲区始终保留 NUL 终止空间。
+/// `OutputDebugStringW` 可能阻塞等待调试器消费上一条输出，不能在宿主或连接线程直接调用。
 pub fn report(stage: &str, pipe: Option<&str>, error: impl fmt::Display) {
+    let line = format_line(stage, pipe, error);
+    {
+        let Ok(mut pending) = PENDING.try_lock() else {
+            return;
+        };
+        if pending.len() < MAX_PENDING {
+            pending.push(line);
+        }
+    }
+    // 队列已满时也要尝试启动写出线程，因为之前的启动可能失败
+    if !WRITING.swap(true, Ordering::AcqRel)
+        && crate::module::spawn("weasel-tip-log", write_pending).is_err()
+    {
+        WRITING.store(false, Ordering::Release);
+    }
+}
+
+fn write_pending() {
+    let pending = || PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let lines = std::mem::take(&mut *pending());
+        for line in &lines {
+            line.write();
+        }
+        if lines.is_empty() {
+            WRITING.store(false, Ordering::Release);
+            // 清除标志前入队的行不会启动新线程，须在此接着写出
+            if pending().is_empty() || WRITING.swap(true, Ordering::AcqRel) {
+                return;
+            }
+        }
+    }
+}
+
+/// 格式化 RPC 连接阶段、错误及可选管道名，不包含输入事件或编辑文本。
+///
+/// 即使格式化超出固定容量，也只保留已安全编码的前缀；缓冲区始终保留 NUL 终止空间。
+fn format_line(stage: &str, pipe: Option<&str>, error: impl fmt::Display) -> DebugLine {
     let mut line = DebugLine::default();
     let _ = write!(
         line,
@@ -54,9 +111,7 @@ pub fn report(stage: &str, pipe: Option<&str>, error: impl fmt::Display) {
         pipe.unwrap_or("<unresolved>")
     );
     line.units[line.len] = b'\n' as u16;
-    unsafe {
-        crate::bindings::OutputDebugStringW(windows_strings::PCWSTR(line.units.as_ptr()));
-    }
+    line
 }
 
 #[cfg(test)]

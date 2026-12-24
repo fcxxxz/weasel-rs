@@ -42,10 +42,13 @@ HostInit == Init /\ edits = <<>> /\ grant = NoLock /\ shown = <<>> /\ delivered 
 \* 排队的异步请求按接收顺序（FIFO）执行，同步请求可插队先执行。请求返回值与会话结果相互独立。
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-requesteditsession
 \* 对接时合并同一上下文的写请求（队列去重），真正进入 DoEditSession 时再读取最新输出。
-WantsWrite == TextRun(outq[ctx]) > 0 \/ (outq[ctx] = <<>> /\ shown # preedit)
+WantsWrite == TextRun(outq[ctx]) > 0
+              \/ (outq[ctx] = <<>> /\ shown # preedit /\ "IgnoreShown" \notin Bugs)
 Idle == ~waiting /\ cookie = 0
+\* 缺陷：请求已被宿主丢弃，排队标记却未清除，此后不再发出任何写请求。
+RequestStuck == "KeepRequested" \in Bugs /\ Damage = "edits" /\ injected
 Schedule ==
-  /\ Idle /\ WantsWrite /\ ctx \notin Range(edits)
+  /\ Idle /\ WantsWrite /\ ctx \notin Range(edits) /\ ~RequestStuck
   /\ edits' = Append(edits, ctx)
   /\ UNCHANGED <<ipc, grant, destroyed, refusal, shown, delivered, leftovers, finishing>>
 
@@ -60,7 +63,7 @@ RefuseEdit ==
 \* 可为当前上下文同步授锁，或按 FIFO 从 edits 队首取出一个已排队的异步请求授锁。
 BeginEdit ==
   /\ Idle /\ refusal' = "none"
-  /\ \/ /\ WantsWrite /\ grant' = Session(ctx, "write") /\ UNCHANGED edits
+  /\ \/ /\ WantsWrite /\ ~RequestStuck /\ grant' = Session(ctx, "write") /\ UNCHANGED edits
      \/ /\ edits # <<>>
         /\ IF "OutOfOrder" \in Bugs
            THEN grant' = Session(edits[Len(edits)], "write") /\ edits' = SubSeq(edits, 1, Len(edits) - 1)
@@ -205,7 +208,17 @@ Account ==
   /\ UNCHANGED <<edits, grant, destroyed, refusal, leftovers, finishing>>
 ProtocolStep == (Background \/ (cookie = 0 /\ ClientStep)) /\ Account
 
-HostNext == \/ ProtocolStep \/ Schedule \/ RefuseEdit \/ BeginEdit \/ EndEdit
+\* 单次暂态损坏（正常协议与宿主动作不可读取 injected）。
+\* 协议侧沿用 WeaselIpc!Upset（"phase"、"view"）；宿主侧模拟显示记录丢失（"shown"）或排队写请求被丢弃（"edits"）。
+HostUpset ==
+  /\ ~injected /\ injected' = TRUE
+  /\ \/ /\ Damage = "shown" /\ shown # <<>> /\ shown' = <<>> /\ UNCHANGED edits
+     \/ /\ Damage = "edits" /\ edits # <<>> /\ edits' = <<>> /\ UNCHANGED shown
+  /\ UNCHANGED <<env, text, ctl, link, srv, chan, extra, crashes, expires, hist,
+                 grant, destroyed, refusal, delivered, leftovers, finishing>>
+Damaged == (Upset /\ Account) \/ HostUpset
+
+HostNext == \/ ProtocolStep \/ Damaged \/ Schedule \/ RefuseEdit \/ BeginEdit \/ EndEdit
             \/ Focus \/ Terminate \/ Destroy \/ DestroyOld \/ DeclineComposition
             \/ PlanFinish \/ HostEndsOld \/ GrantFinish \/ Finish
 HostSpec == HostInit /\ [][HostNext]_all
@@ -215,13 +228,33 @@ HostSpec == HostInit /\ [][HostNext]_all
 
 \* 仅对已获准的本地回调及反复可执行的本地协议任务施加公平性；不要求宿主必然授锁或 Server 必然应答。
 LocalTask(A) == cookie = 0 /\ A /\ Account
-Progress ==
-  /\ HostSpec /\ WF_all(EndEdit \/ DeclineComposition \/ Finish)
+ProgressFairness ==
+  /\ WF_all(EndEdit \/ DeclineComposition \/ Finish)
   /\ WF_all(LocalTask(SyncTimeout)) /\ SF_all(LocalTask(GiveUp))
   /\ SF_all(LocalTask(Inject)) /\ SF_all(LocalTask(DeliverInjected \/ Deliver))
   /\ \A c \in 1..MaxCtx : SF_all(LocalTask(OutputTimeout(c)))
+Progress == HostSpec /\ ProgressFairness
 \* 已进入的编辑会话回调最终必然返回并释放写锁。
 CallbackReturns == (cookie # 0) ~> (cookie = 0)
+
+\* 自稳定公平性：假设故障停止后 Server 恢复响应，宿主最终授锁并接受 composition。
+\* 写会话会反复打断 cookie = 0 的本地任务，因此使用 SF。
+HostAccepts ==
+  /\ SF_all(BeginEdit) /\ SF_all(EndEdit /\ refusal' = "none")
+  /\ SF_all(PlanFinish \/ GrantFinish)
+RecoveryFairness ==
+  /\ ProgressFairness /\ HostAccepts /\ WF_all(Server /\ Account)
+  /\ SF_all(LocalTask(Recv)) /\ SF_all(LocalTask(Connect \/ CloseOrphan))
+  /\ SF_all(LocalTask(~waiting /\ Resume)) /\ SF_all(LocalTask(~waiting /\ Probe))
+Recovering == HostSpec /\ RecoveryFairness
+\* 用户依次组字、切换输入框、再输入，且损坏发生在切换之前。只约束没有公平性要求的用户操作。
+DamagedFirst == /\ ctx' # ctx => injected
+                /\ typed' # typed /\ typed > 0 => ctx > 1
+SwitchRecovering == HostInit /\ [][HostNext /\ DamagedFirst]_all /\ RecoveryFairness
+\* 在 WeaselIpc!Stabilizes 之外，同时要求宿主侧显示与待办状态彻底收敛。
+ShownStabilizes == <>[](/\ cookie = 0 /\ edits = <<>> /\ shown = preedit
+                        /\ leftovers = {} /\ finishing = 0
+                        /\ \A c \in 1..MaxCtx : outq[c] = <<>>)
 
 ----------------------------------------------------------------------------
 \* 安全性（Safety）
@@ -285,6 +318,13 @@ NoNestedWait == waiting => cookie = 0
 
 ----------------------------------------------------------------------------
 \* 可达性探针：验证时预期被违反，用于确认关键边界场景均可到达。
+\* 损坏后先切换输入框，Probe 核对前又在新输入框中输入。
+NeverTypedBeforeProbe ==
+  ~(injected /\ conn = 1 /\ ctx = 2
+    /\ keyCtx[1] = 1 /\ keyCtx[2] = 2
+    /\ pending = <<2>> /\ comp = <<1>>
+    /\ sCancel = 0)
+NeverShownLate == ~(injected /\ Settled /\ Aligned /\ shown # preedit)
 NeverStale == ~(cookie # 0 /\ cookie # ctx)
 NeverFinishedLate == ~(finishing # 0 /\ finishing \notin leftovers /\ shown # <<>>)
 NeverOvertaken == ~(cookie = ctx /\ ctx \in Range(edits))

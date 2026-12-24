@@ -55,8 +55,8 @@ pub struct Client<SessionId, Action, Mode, Entry = Action> {
     /// 最近一次分配的输入序号。
     last: Seq,
     pending: VecDeque<Pending<Entry>>,
-    /// 已在当前连接上发出、已被本地取消但 Server 尚未确认的输入序号。
-    void: VecDeque<Seq>,
+    /// 已被本地取消但 Server 尚未处理的输入；恢复原 session 时按序补发。
+    void: VecDeque<Pending<Action>>,
 
     cancel: Seq,
     /// Server 已确认处理到的取消水位。
@@ -131,6 +131,11 @@ where
         self.confirmed < self.cancel
     }
 
+    /// 判断 Server 是否已处理到取消水位 `seq`。
+    pub fn is_cancel_confirmed(&self, seq: Seq) -> bool {
+        self.confirmed >= seq
+    }
+
     pub fn is_attached(&self) -> bool {
         self.phase == Phase::Up
     }
@@ -158,7 +163,9 @@ where
         match self.phase {
             Phase::Down => false,
             Phase::Attaching => true,
-            Phase::Up => self.has_pending() || self.is_behind() || self.is_probing(),
+            Phase::Up => {
+                self.has_pending() || !self.void.is_empty() || self.is_behind() || self.is_probing()
+            }
         }
     }
 
@@ -192,7 +199,15 @@ where
     /// 判断 `seq` 是否已经结束，即既不在待结果队列中，也不在待确认的已取消集合中。
     pub fn is_settled(&self, seq: Seq) -> bool {
         let is_pending = self.pending.iter().any(|pending| pending.seq == seq);
-        !is_pending && !self.void.contains(&seq)
+        !is_pending && !self.void.iter().any(|void| void.seq == seq)
+    }
+
+    pub fn has_session(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn is_known(&self, session: &SessionId) -> bool {
+        self.session.as_ref() == Some(session)
     }
 
     pub fn is_replaced_by(&self, session: &SessionId) -> bool {
@@ -230,8 +245,11 @@ where
         let seq = self.next_seq();
         self.void_pending();
         self.cancel = seq;
-        if self.phase == Phase::Up {
-            self.void.push_back(seq);
+        if self.session.is_some() {
+            self.void.push_back(Pending {
+                seq,
+                entry: action.clone(),
+            });
         }
         self.send(ToServer::Input(Input {
             seq,
@@ -310,6 +328,7 @@ where
     pub fn abandon_session(&mut self) {
         self.disconnected();
         self.session = None;
+        self.void.clear();
         self.cancel();
     }
 
@@ -334,14 +353,13 @@ where
     pub fn disconnected(&mut self) {
         self.phase = Phase::Down;
         self.outgoing.clear();
-        self.void.clear();
         self.probe = None;
         self.probes = false;
     }
 
     /// 处理 Server 返回的 `Attached`。
     ///
-    /// 若恢复了原有会话，则补发 Server 尚未见过的待处理输入并返回 `None`；
+    /// 若恢复了原有会话，则按序补发 Server 尚未处理的输入（包括已取消的）并返回 `None`；
     /// 若 Server 分配了新会话，则取消所有旧待处理输入且不补发（避免旧输入混入新会话），
     /// 并按顺序交还这些尚未得到结果的记录。
     pub fn attached(
@@ -364,12 +382,18 @@ where
             self.void.clear();
             return Some(events);
         }
-        self.confirm(position.cancel);
-        let unseen: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|pending| pending.seq > position.last)
-            .map(|pending| ToServer::Input(self.input(pending)))
+        self.settle_void(position.last);
+        // 取消水位随 `Attach` 送达，但已取消的输入可能尚未处理
+        if self.void.is_empty() {
+            self.confirm(position.cancel);
+        }
+        // 已取消的输入序号都小于仍在等待的输入
+        let void = self.void.iter().map(|void| self.input(void));
+        let pending = self.pending.iter().map(|pending| self.input(pending));
+        let unseen: Vec<_> = void
+            .chain(pending)
+            .filter(|input| input.seq > position.last)
+            .map(ToServer::Input)
             .collect();
         self.outgoing.extend(unseen);
         self.sync();
@@ -379,6 +403,8 @@ where
     pub fn synced(&mut self, position: Position<Mode>) {
         self.mode = Some(position.mode);
         self.confirm(position.cancel);
+        // `Sync` 排在已取消的输入之后
+        self.settle_void(position.cancel.min(self.cancel));
     }
 
     /// 收到 Server 的 `Busy` 通知，推进进展计数以延长停滞判定。
@@ -419,8 +445,12 @@ where
 
     fn void_pending(&mut self) -> Vec<Entry> {
         let pending = mem::take(&mut self.pending);
-        if self.phase == Phase::Up {
-            self.void.extend(pending.iter().map(|pending| pending.seq));
+        // 尚无 session 时无法补发
+        if self.session.is_some() {
+            self.void.extend(pending.iter().map(|pending| Pending {
+                seq: pending.seq,
+                entry: pending.entry.borrow().clone(),
+            }));
         }
         pending.into_iter().map(|pending| pending.entry).collect()
     }
@@ -429,17 +459,16 @@ where
         let cancel = cancel.min(self.cancel);
         self.steps += u64::from(cancel > self.confirmed);
         self.confirmed = self.confirmed.max(cancel);
-        self.settle_void(cancel);
     }
 
     /// 清理序号不大于 `seq` 的已取消记录，表示 Server 已处理到该位置。
     fn settle_void(&mut self, seq: Seq) {
         let before = self.void.len();
-        self.void.retain(|&void| void > seq);
+        self.void.retain(|void| void.seq > seq);
         self.steps += u64::from(self.void.len() < before);
     }
 
-    fn input(&self, pending: &Pending<Entry>) -> Input<Action> {
+    fn input<Recorded: Borrow<Action>>(&self, pending: &Pending<Recorded>) -> Input<Action> {
         Input {
             seq: pending.seq,
             progress: self.progress(),
