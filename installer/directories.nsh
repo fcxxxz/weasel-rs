@@ -137,8 +137,17 @@ Function CheckInstallDirectory
   StrCpy $DirectoryProblem 0
   ${If} $R8 == 0
   ${AndIf} $INSTDIR != $InstalledDir
-    IfFileExists "$INSTDIR\*.*" 0 install_directory_verdict
+    ; “浏览”中新建的空文件夹已经存在，不能仅用通配符判断是否为空。
+    IfFileExists "$INSTDIR" 0 install_directory_verdict
     StrCpy $DirectoryProblem 3
+    ClearErrors
+    ${GetFileAttributes} "$INSTDIR" "REPARSE_POINT" $R7
+    IfErrors install_directory_verdict
+    StrCmp $R7 1 install_directory_verdict
+    StrCpy $R6 $INSTDIR
+    System::Call 'shlwapi::PathIsDirectoryEmptyW(w R6) i.R7'
+    StrCmp $R7 1 0 install_directory_verdict
+    StrCpy $DirectoryProblem 0
   ${EndIf}
   install_directory_verdict:
     ; 各检查函数都借用 $R8，合法与否只由问题编号决定。
@@ -153,9 +162,9 @@ Function ReportInstallDirectoryProblem
   ${If} $DirectoryProblem == 2
     MessageBox MB_OK|MB_ICONSTOP "$INSTDIR 是系统目录或用户目录，不能作为安装目录。请选择其他位置。" /SD IDOK
   ${ElseIf} $DirectoryProblem == 3
-    MessageBox MB_OK|MB_ICONSTOP "$INSTDIR 不是空目录。安装到 Program Files 之外时，安装器会收回该目录的写权限，因此只接受空目录，以免影响其中已有的文件。$\r$\n$\r$\n请换一个空目录，或保持默认的安装位置。" /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "无法使用 $INSTDIR。安装器需要更改此文件夹的写入权限，只能选择空文件夹，且不能是目录链接。$\r$\n$\r$\n请换一个空目录，或保持默认的安装位置。" /SD IDOK
   ${Else}
-    MessageBox MB_OK|MB_ICONSTOP "安装目录无效：请输入本地磁盘上的绝对路径（例如 D:\Apps\Weasel-RS），不能是磁盘根目录。" /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "请点“浏览”选择本地磁盘上的文件夹，不能直接选择磁盘根目录。" /SD IDOK
   ${EndIf}
 FunctionEnd
 
@@ -310,7 +319,7 @@ Function ReportDataDirectoryProblem
   ${ElseIf} $DirectoryProblem == 3
     MessageBox MB_OK|MB_ICONSTOP "数据目录不能位于安装目录（$INSTDIR）内。请选择其他位置。" /SD IDOK
   ${Else}
-    MessageBox MB_OK|MB_ICONSTOP "数据目录无效：请输入本地磁盘上的绝对路径（例如 D:\Rime），不能是磁盘根目录。" /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "请点“浏览”选择本地磁盘上的数据文件夹，不能直接选择磁盘根目录。" /SD IDOK
   ${EndIf}
 FunctionEnd
 
@@ -335,22 +344,39 @@ Function DataDirectoryCreate
   nsDialogs::Create 1018
   Pop $DataDialog
   ${If} $DataDialog == error
-    Abort
+    MessageBox MB_OK|MB_ICONSTOP "无法打开数据目录选择页面，请重新运行安装程序。"
+    SetErrorLevel 1
+    Quit
   ${EndIf}
-  ${NSD_CreateLabel} 0 0 100% 28u "小狼毫RS 的用户词典、输入方案和自定义配置保存在这个目录，按 Windows 用户分别设置。卸载时不会删除这里的数据。"
+  ${NSD_CreateLabel} 0 0 100% 28u "这里保存当前用户的词典、输入方案和配置。保留当前目录即可，也可以点“浏览”选择其他文件夹。"
   Pop $0
   ${NSD_CreateText} 0 32u -74u 14u $UserDataDir
   Pop $DataDirEdit
   ${NSD_CreateButton} -66u 30u 66u 16u "浏览…"
   Pop $DataDirBrowse
   ${NSD_OnClick} $DataDirBrowse DataDirectoryBrowse
-  ${NSD_CreateLabel} 0 52u 100% 40u "目录不能是磁盘根目录，也不能位于安装目录（$INSTDIR）内。更换目录不会迁移已有数据；要保留旧数据，请先把原目录中的文件复制到新目录。"
+  ${If} $IsUpgrade == 1
+    ${NSD_CreateButton} -66u 52u 66u 16u "恢复原目录"
+  ${Else}
+    ${NSD_CreateButton} -66u 52u 66u 16u "恢复默认"
+  ${EndIf}
+  Pop $0
+  ${NSD_OnClick} $0 DataDirectoryReset
+  ${NSD_CreateLabel} 0 78u 100% 42u "卸载会保留数据。更换目录不会自动复制原来的词典和配置。$\r$\n$\r$\n请选择程序安装目录以外、当前用户可以写入的文件夹。"
   Pop $0
   nsDialogs::Show
 FunctionEnd
 
+Function DataDirectoryReset
+  Pop $0
+  StrCpy $UserDataDir $InitialDataDir
+  ${NSD_SetText} $DataDirEdit $UserDataDir
+FunctionEnd
+
 Function DataDirectoryBrowse
-  nsDialogs::SelectFolderDialog "选择 Rime 数据目录" $UserDataDir
+  Pop $0
+  ${NSD_GetText} $DataDirEdit $0
+  nsDialogs::SelectFolderDialog "选择 Rime 数据目录" $0
   Pop $0
   ${If} $0 != "error"
     StrCpy $UserDataDir $0
@@ -364,6 +390,12 @@ Function DataDirectoryLeave
   ${If} $R8 == 0
     Call ReportDataDirectoryProblem
     Abort
+  ${EndIf}
+  ${If} $IsUpgrade == 1
+  ${AndIf} $UserDataDir != $InitialDataDir
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "要更换数据目录吗？$\r$\n$\r$\n原目录：$InitialDataDir$\r$\n新目录：$UserDataDir$\r$\n$\r$\n原目录中的词典和配置会保留，但不会自动复制到新目录。选择“否”可返回并点“恢复原目录”。" IDYES data_directory_confirmed
+    Abort
+    data_directory_confirmed:
   ${EndIf}
 FunctionEnd
 

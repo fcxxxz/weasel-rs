@@ -39,7 +39,7 @@ Function PrepareUiAccessRenderer
     !insertmacro InstallLog "INFO: 无人值守安装未指定 /UIACCESS，使用普通 renderer"
     Goto uiaccess_done
   uiaccess_ask:
-    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "是否为 renderer 创建并信任本机自签名证书？$\r$\n$\r$\n选择“是”可改善开始菜单等系统界面的候选框显示。安装器将向本机的受信任根证书库添加专用测试证书，并启用 renderer 的 UIAccess 权限（可跨权限级别访问界面）。签名后立即删除私钥，只保留公钥证书。$\r$\n$\r$\n选择“否”安装普通版本，不更改证书信任，但部分系统界面可能无法显示候选框。" /SD IDNO IDYES sign_renderer IDNO uiaccess_done
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "是否启用开始菜单等系统界面中的候选框？$\r$\n$\r$\n选择“是”将向本机受信任的根证书库添加专用自签名证书，并为候选框程序启用 UIAccess 权限（可跨权限级别访问界面）。签名后立即删除私钥，只保留公钥证书。$\r$\n$\r$\n选择“否”也能安装输入法，不会添加证书。部分系统界面可能无法显示候选框。" /SD IDNO IDYES sign_renderer IDNO uiaccess_done
   sign_renderer:
   SetOutPath "$PLUGINSDIR"
   ClearErrors
@@ -62,7 +62,7 @@ Function PrepareUiAccessRenderer
     ${If} $0 != 0
       Abort
     ${EndIf}
-    MessageBox MB_OK|MB_ICONEXCLAMATION "UIAccess 签名失败，将安装普通 renderer。$\r$\n请查看安装日志。" /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "无法启用系统界面候选框，将继续安装普通版本。$\r$\n请查看安装日志。" /SD IDOK
     Goto uiaccess_done
   ${EndIf}
   ClearErrors

@@ -65,14 +65,14 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "Weasel-RS contributors"
 !define MUI_ICON "${PROJECT_ROOT}\assets\weasel.ico"
 !define MUI_UNICON "${PROJECT_ROOT}\assets\weasel.ico"
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TEXT "欢迎安装小狼毫 RS，中州韵输入法的 Windows 文本服务框架前端。"
+!define MUI_WELCOMEPAGE_TEXT "向导将安装小狼毫 RS 输入法。$\r$\n$\r$\n首次安装可直接使用默认设置，也可以点“浏览”分别选择程序和词典的存放位置。升级时会沿用原安装目录。$\r$\n$\r$\n安装程序会自动准备运行库、注册输入法并启动服务。"
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_LICENSEPAGE_CHECKBOX
 !insertmacro MUI_PAGE_LICENSE "${PROJECT_ROOT}\LICENSE"
 ; 升级沿用登记的安装目录，目录页被跳过；全新安装可以自选位置。
 !define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPre
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryLeave
-!define MUI_DIRECTORYPAGE_TEXT_TOP "选择小狼毫RS 程序文件的安装位置。$\r$\n$\r$\n推荐保持默认的 Program Files：只有系统保护目录中的程序才能在开始菜单等系统界面里显示候选框。安装到其他位置时，该目录必须是空目录，安装器会把它的写权限收归管理员。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "选择小狼毫 RS 的安装位置。$\r$\n$\r$\n建议保留默认位置，以便在开始菜单等系统界面显示候选框。也可以点“浏览”选择其他空文件夹。安装后，只有管理员和系统可以写入该文件夹。"
 !define MUI_DIRECTORYPAGE_TEXT_DESTINATION "安装目录(&I)"
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom DataDirectoryCreate DataDirectoryLeave
@@ -82,7 +82,7 @@ Page custom DataDirectoryCreate DataDirectoryLeave
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_REBOOTLATER_DEFAULT
 !define MUI_FINISHPAGE_TEXT_REBOOT "小狼毫RS 已安装。部分正在使用的 DLL 或运行库需要重启后才能完成更新。请保存工作后重启计算机。"
-!define MUI_FINISHPAGE_TEXT "小狼毫RS 已安装。"
+!define MUI_FINISHPAGE_TEXT "小狼毫 RS 已安装。$\r$\n$\r$\n按 Win + 空格切换到小狼毫 RS，即可开始输入。$\r$\n$\r$\n右键单击输入法图标，可打开设置或用户文件夹。"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -106,6 +106,7 @@ Var DesktopUserSid
 Var DesktopAppData
 Var DataDialog
 Var DataDirEdit
+Var InitialDataDir
 Var DataDirBrowse
 Var DirectoryProblem
 
@@ -210,6 +211,7 @@ Function .onInit
     ${EndIf}
   ${EndIf}
   Call ResolveUserDataDir
+  StrCpy $InitialDataDir $UserDataDir
   ; 无人值守安装没有向导页替用户校验目录。
   IfSilent silent_directories gui_directories
   silent_directories:

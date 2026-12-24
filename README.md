@@ -8,14 +8,26 @@
 
 本项目基于诸多开源组件及技术，其许可清单见 [第三方许可清单](THIRD-PARTY-LICENSES.txt)。
 
-下载最新版本：[Releases](https://github.com/ksqsf/weasel-rs/releases)
+## 下载安装
 
-## 安装与使用
+1. 打开 [本仓库的安装包下载页](https://github.com/fcxxxz/weasel-rs/releases)，在 **Assets** 中下载与系统匹配的完整版。常见的 Intel 或 AMD 电脑选以 `-x64-setup.exe` 结尾的文件。`.sha256` 是校验文件。
+2. **双击下载的安装包**，确认 Windows 的管理员权限提示。阅读并接受许可协议后，按向导继续。
+3. **安装目录**用于存放程序。首次安装建议保留默认位置 `C:\Program Files\Weasel-RS`，也可以点“浏览”选择其他空文件夹。升级时自动沿用原安装目录。
+4. **数据目录**用于保存当前 Windows 用户的 Rime 词典、输入方案和配置。默认位置为 `%APPDATA%\Weasel-RS\Rime`。如果要使用其他位置已有的词典和配置，点“浏览”选中存放它们的文件夹。升级时可点“恢复原目录”撤销本次选择。**更换目录不会自动复制旧数据**，卸载也会保留数据。
+5. 保留默认组件，点“安装”。如果向导询问是否启用系统界面候选框，可按需选择。安装完成后，按 **Win + 空格** 切换到小狼毫 RS。如果向导提示重启，请先保存工作并重启电脑。
 
-软件适用于 Windows 10 (1809 版本及以上) ~ Windows 11，
-部分功能要求具有 Windows 10 (版本 1903) 或更新版本的操作系统。
+完整版已包含所需的 VC++ 运行库。安装器会自动安装依赖、注册输入法并启动服务。更新时下载本仓库的新安装包，双击覆盖安装即可。本版默认关闭上游自动更新。
 
-安装完成后，选择*输入法指示器*中的 Rime 图标，开始使用小狼毫进行输入。
+### 系统界面候选框
+
+在默认安装位置，启用此选项可改善开始菜单等系统界面的候选框显示。安装器会将一张本机自签名证书加入受信任的根证书库，并为候选框程序启用 UIAccess。选择“否”也能正常安装。
+
+如果将程序安装在 Program Files 和 Windows 目录之外，向导会跳过此选项。为保护程序文件，安装器会将该目录设为仅管理员和 SYSTEM 可写，普通用户只读。
+
+## 使用与配置
+
+软件适用于 Windows 10（1809 版本及以上）和 Windows 11，部分功能需要 Windows 10 1903 或更新版本。
+
 右键输入法状态指示器（或在设置中开启托盘图标后，右键系统*托盘区* Rime 图标），
 可通过设置 / 用户文件夹对小狼毫及 Rime 输入引擎进行自定义配置。
 
@@ -25,41 +37,17 @@ Rime 配置决定输入法的输入方案与交互，见 [Rime定制指南](http
 
 小狼毫 RS **不兼容** 小狼毫 (C/C++版) 的配置文件 (weasel.yaml/weasel.custom.yaml) 。
 
-## 安装目录与数据目录
-
-安装向导中有两个目录可以选择：
-
-- **安装目录**：程序文件的位置，默认 `C:\Program Files\Weasel-RS`。全新安装时可以改为其他位置，
-  升级时沿用上次的目录。Program Files 与 Windows 目录受系统保护；选择其他位置时，该目录必须是
-  空目录，安装器会把它设为仅管理员可写（SYSTEM 与管理员完全控制，普通用户只读），但保护强度
-  仍不及系统保护目录。
-- **数据目录**：Rime 用户词典与配置的位置，默认 `%APPDATA%\Weasel-RS\Rime`，按 Windows 用户分别
-  设置，登记在 `HKCU\Software\Weasel-RS\UserDataDir`。卸载时保留其中的数据；更换目录不会迁移
-  已有数据。
-
-候选框在开始菜单等系统界面中的显示（UIAccess）只对安装在系统保护目录内的程序生效；
-安装到其他位置时，安装器自动跳过这一步，不向根证书库添加证书。
-
-无人值守安装（`/S`）用 `/D=` 和 `/DATA=` 指定两个目录，用 `/UIACCESS` 启用上述证书信任：
-
-```text
-Weasel-RS-0.1.10-x64-setup.exe /S /D=D:\Apps\Weasel-RS /DATA=D:\Rime /UIACCESS
-```
-
-`/D=` 必须是最后一个参数，不加引号，即使路径中有空格。
-
-本分支的构建不内置自动更新：上游的更新包不认识自定义的安装目录和数据目录。
-需要更新功能时，在运行 `scripts\build-release.ps1` 前设置 `WINSPARKLE_APPCAST_URL`
-与 `WINSPARKLE_PUBLIC_KEY`；`-DisableUpdater` 可以强制关闭。
-
 ## 自定义皮肤
 
 小狼毫通过 wasm 提供自定义皮肤接口，但目前并不保证接口稳定。
 `themes/wasm/` 下包括 SDK 及自带主题源码，可供参考。
 
-## 构建
+<details>
+<summary>开发者选项 · 从源码构建</summary>
 
-开发构建：
+发布构建默认不内置更新源。如需配置自己的更新服务，可设置 `WINSPARKLE_APPCAST_URL` 和 `WINSPARKLE_PUBLIC_KEY`。传入 `-DisableUpdater` 可强制关闭自动更新。
+
+### 开发构建
 
 ```powershell
 # 首先下载构建所需要的组件
@@ -68,10 +56,12 @@ Weasel-RS-0.1.10-x64-setup.exe /S /D=D:\Apps\Weasel-RS /DATA=D:\Rime /UIACCESS
 cargo build --workspace --release
 ```
 
-发布构建：
+### 发布构建
 
 ```powershell
 # 构建输入法及安装包
 .\scripts\build-release.ps1
 .\scripts\build-installer.ps1
 ```
+
+</details>
