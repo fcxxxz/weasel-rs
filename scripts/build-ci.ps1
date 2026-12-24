@@ -27,8 +27,15 @@ try {
     # if ($LASTEXITCODE -ne 0) { Write-Warning 'Workspace tests failed.' }
 
     foreach ($script in @('download_librime.ps1', 'download_vcredist.ps1', 'download_winsparkle.ps1')) {
-        & pwsh -NoProfile -File (Join-Path $PSScriptRoot $script)
-        if ($LASTEXITCODE -ne 0) { throw "$script failed (exit code $LASTEXITCODE)." }
+        # 下载中断时重新调用原脚本，保留其签名和完整性检查。
+        $maxAttempts = 3
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            & pwsh -NoProfile -File (Join-Path $PSScriptRoot $script)
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq $maxAttempts) { throw "$script failed (exit code $LASTEXITCODE)." }
+            Write-Warning "$script failed on attempt $attempt, retrying."
+            Start-Sleep -Seconds (5 * $attempt)
+        }
     }
 
     & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'build-release.ps1') -Architecture $Architecture

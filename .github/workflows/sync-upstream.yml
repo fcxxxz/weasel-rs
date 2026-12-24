@@ -1,0 +1,153 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'fcxxxz/weasel-rs' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: read
+    outputs:
+      upstream: ${{ steps.plan.outputs.upstream }}
+      base: ${{ steps.plan.outputs.base }}
+      count: ${{ steps.plan.outputs.count }}
+      candidate: ${{ steps.merge.outputs.candidate }}
+      issue: ${{ steps.plan.outputs.issue }}
+      reason: ${{ steps.merge.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check for new upstream commits
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/ksqsf/weasel-rs.git refs/heads/master
+          upstream=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            echo "Already up to date at $upstream" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          base=$(git merge-base HEAD "$upstream")
+          issue=$(gh api --paginate "repos/$GH_REPO/issues?state=all&per_page=100" \
+            --jq '.[] | select(.user.login=="github-actions[bot]" and .title=="上游更新通知 · ksqsf/weasel-rs") | .number' | head -n1)
+          if [[ -n "$issue" && "$GITHUB_EVENT_NAME" == schedule ]]; then
+            # 同一对提交失败后留待手动重试，避免每小时重复构建和发信。
+            marker="<!-- sync:$GITHUB_SHA:$upstream -->"
+            bodies=$(gh api "repos/$GH_REPO/issues/$issue" --jq .body
+                     gh api --paginate "repos/$GH_REPO/issues/$issue/comments?per_page=100" \
+                       --jq '.[] | select(.user.login=="github-actions[bot]") | .body')
+            if grep -Fq "$marker" <<< "$bodies"; then
+              echo "Already reported $upstream for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "count=$(git rev-list --count HEAD..$upstream)" >> "$GITHUB_OUTPUT"
+          echo "issue=$issue" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare isolated merge
+        id: merge
+        if: steps.plan.outputs.upstream != ''
+        env:
+          UPSTREAM: ${{ steps.plan.outputs.upstream }}
+          BASE: ${{ steps.plan.outputs.base }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet "$BASE" "$UPSTREAM" -- .github/workflows; then
+            echo "reason=上游改动了 GitHub Actions 工作流，需要人工审核。" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git merge --no-ff -m "Merge ksqsf/weasel-rs master at $UPSTREAM" "$UPSTREAM"; then
+            echo "reason=合并失败，请检查冲突文件。" >> "$GITHUB_OUTPUT"
+            git diff --name-only --diff-filter=U >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          git push origin "HEAD:refs/heads/automation/sync-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "candidate=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: prepare
+    if: needs.prepare.outputs.candidate != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      candidate: ${{ needs.prepare.outputs.candidate }}
+
+  notify:
+    needs: [prepare, verify]
+    if: always() && needs.prepare.outputs.upstream != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+      BASE: ${{ needs.prepare.outputs.base }}
+      CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+      ISSUE: ${{ needs.prepare.outputs.issue }}
+      REASON: ${{ needs.prepare.outputs.reason }}
+      RESULT: ${{ needs.verify.result }}
+      COUNT: ${{ needs.prepare.outputs.count }}
+    steps:
+      - name: Notify repository owner
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)
+          if [[ -n "$CANDIDATE" && "$head" == "$CANDIDATE" && "$RESULT" == success ]]; then
+            status="已通过测试、合并并[发布安装包](https://github.com/$GH_REPO/releases/latest)。"
+          elif [[ -n "$CANDIDATE" && "$head" == "$CANDIDATE" ]]; then
+            status="已合并，发布未完成，请检查构建记录。"
+          elif [[ "$head" != "$GITHUB_SHA" ]]; then
+            status="构建期间 master 有新提交，已跳过本次更新，下一轮重新检查。"
+          else
+            status="${REASON:-测试或打包未通过，请查看构建记录。} master 保持不变。"
+          fi
+          cat > notice.md <<EOF
+          @$GITHUB_REPOSITORY_OWNER 上游有 $COUNT 个新提交，$status
+
+          [查看上游改动](https://github.com/ksqsf/weasel-rs/compare/$BASE...$UPSTREAM) · [本次同步记录](https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID)
+
+          <!-- sync:$GITHUB_SHA:$UPSTREAM -->
+
+          EOF
+          # 上游标题只作为缩进代码块展示，避免触发额外的用户提及。
+          gh api "repos/ksqsf/weasel-rs/compare/$BASE...$UPSTREAM" \
+            --jq '.commits[-5:][] | "    " + .sha[:7] + " " + (.commit.message | split("\n")[0] | gsub("[[:cntrl:]]"; " ") | .[:120])' >> notice.md || true
+          if [[ -z "$ISSUE" ]]; then
+            gh issue create --title '上游更新通知 · ksqsf/weasel-rs' --body-file notice.md
+          else
+            gh issue comment "$ISSUE" --body-file notice.md
+          fi
+
+      - name: Remove temporary branch
+        if: always() && env.CANDIDATE != ''
+        run: |
+          gh api --method DELETE "repos/$GH_REPO/git/refs/heads/automation/sync-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

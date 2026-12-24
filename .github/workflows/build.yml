@@ -4,23 +4,26 @@ on:
   push:
     branches:
       - master
-    tags:
-      - '**'
-      - '!latest'
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      candidate:
+        description: 上游同步生成的待验证合并提交
+        type: string
+        required: true
 
 permissions:
   contents: read
 
-# 只取消被新提交取代的分支/PR 构建；tag 与手动运行各自独立成组，永不取消。
 concurrency:
-  group: build-${{ github.event_name }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/') }}
+  group: windows-${{ github.event_name }}-${{ inputs.candidate || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    permissions:
+      contents: read
     runs-on: windows-2022
     timeout-minutes: 60
     defaults:
@@ -32,6 +35,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
 
       - name: Prepare build environment
@@ -60,6 +64,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Tests with librime failed.' }
 
   build:
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.build.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -81,6 +89,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
 
       - name: Prepare build environment
@@ -103,15 +112,15 @@ jobs:
           compression-level: 0
           retention-days: 30
 
-  latest:
+  publish:
     needs: [check, build]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    if: github.repository == 'fcxxxz/weasel-rs' && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     concurrency:
-      group: release-latest
+      group: publish-master
       cancel-in-progress: false
     steps:
       - name: Download installers and checksums
@@ -121,96 +130,61 @@ jobs:
           merge-multiple: true
           path: assets
 
-      - name: Replace the latest prerelease
+      - name: Verify packages, advance master and publish a versioned release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TARGET: ${{ inputs.candidate || github.sha }}
+        working-directory: assets
+        shell: bash
         run: |
+          set -euo pipefail
+          [[ $VERSION =~ ^[0-9]+[.][0-9]+[.][0-9]+$ && $TARGET =~ ^[0-9a-f]{40}$ ]]
+          files=()
+          for arch in x64 arm64; do
+            for variant in '' -mini; do
+              file="Weasel-RS-$VERSION-$arch$variant-setup.exe"
+              test -s "$file"
+              test "$(tr -d '\r' < "$file.sha256")" = "$(sha256sum "$file")"
+              files+=("$file" "$file.sha256")
+            done
+          done
+
           head=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)
-          if [ "$head" != "$GITHUB_SHA" ]; then
-            echo "::notice::master has moved on; keeping the current prerelease."
+          if [[ $head != "$GITHUB_SHA" && $head != "$TARGET" ]]; then
+            echo "::notice::master has moved on. Skipping stale build."
             exit 0
           fi
-          if gh release view latest --json id > /dev/null; then
-            gh release delete latest --cleanup-tag --yes
+          if [[ $head != "$TARGET" ]]; then
+            # GITHUB_TOKEN 推送不会再次启动构建，直接发布本轮已验证的安装包。
+            gh api --method PATCH "repos/$GH_REPO/git/refs/heads/master" -f sha="$TARGET" -F force=false --silent
           fi
-          gh release create latest assets/* --prerelease --target "$GITHUB_SHA" \
-            --title latest --notes "Automated build of $GITHUB_SHA."
 
-  release:
-    needs: build
-    if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/')
-    environment: release-signing
-    runs-on: windows-2022
-    permissions:
-      contents: write
-    concurrency:
-      group: release-${{ github.ref }}
-      cancel-in-progress: false
-    steps:
-      - name: Check out signing script
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+          prefix="v$VERSION-fork."
+          refs=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$prefix?per_page=100" --jq '.[] | [.ref,.object.sha] | @tsv')
+          tag=$(awk -v sha="$TARGET" '$2 == sha {sub("^refs/tags/","",$1);print $1;exit}' <<< "$refs")
+          if [[ -n $tag ]]; then
+            if gh release view "$tag" --json isDraft --jq '.isDraft' | grep -qx false; then
+              echo "Already released as $tag"
+              exit 0
+            fi
+          else
+            last=$(awk -F '[.\t]' '$(NF-1) ~ /^[0-9]+$/ && $(NF-1)+0 > n {n=$(NF-1)+0} END {print n+0}' <<< "$refs")
+            tag="$prefix$((last+1))"
+          fi
+          base="https://github.com/$GH_REPO/releases/download/$tag/Weasel-RS-$VERSION"
+          cat > ../notes.md <<EOF
+          ### 下载并双击安装
 
-      - name: Download installer and checksum
-        uses: actions/download-artifact@v7
-        with:
-          pattern: Weasel-RS-*
-          merge-multiple: true
-          path: release-assets
+          - **[Windows x64 完整版]($base-x64-setup.exe)**（常见的 Intel 或 AMD 电脑）
+          - **[Windows 11 ARM64 完整版]($base-arm64-setup.exe)**（Windows on Arm 设备）
 
-      - name: Read release version
-        id: version
-        shell: pwsh
-        run: |
-          $manifest = Get-Content -LiteralPath tip/Cargo.toml -Raw
-          $match = [regex]::Match($manifest, '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"\s*$')
-          if (!$match.Success) { throw 'Unable to read release version.' }
-          "version=$($match.Groups[1].Value)" >> $env:GITHUB_OUTPUT
+          完整版自带运行库。双击安装包，按向导选择程序目录和 Rime 数据目录，保持默认选项即可安装。升级时沿用原安装目录，更换数据目录不会迁移已有词典。安装后按 **Win + 空格** 切换输入法。
 
-      - name: Prepare WinSparkle signer
-        shell: pwsh
-        run: ./scripts/download_winsparkle.ps1
+          Mini 版会按需联网下载运行库。.sha256 文件用于校验。安装包未做发行者数字签名，Windows 可能提示未知发布者。
 
-      - name: Sign Mini installers
-        shell: pwsh
-        env:
-          WINSPARKLE_PRIVATE_KEY: ${{ secrets.WINSPARKLE_PRIVATE_KEY }}
-          WINSPARKLE_PUBLIC_KEY: ${{ vars.WINSPARKLE_PUBLIC_KEY || 'GAmmGQQoLRtAPyTj3s2gtK9NfVnlcqPHaGJbDF3Zc9E=' }}
-          BUILD_VERSION: ${{ steps.version.outputs.version }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          if ($env:RELEASE_TAG -cne "v$env:BUILD_VERSION") { throw 'Release tag and Cargo version differ.' }
-          foreach ($architecture in @('x64', 'arm64')) {
-            ./scripts/sign-update.ps1 -Installer "release-assets/Weasel-RS-$env:BUILD_VERSION-$architecture-mini-setup.exe" -PublicKey $env:WINSPARKLE_PUBLIC_KEY
-          }
-
-      - name: Attach installer to release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          BUILD_VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $assets = foreach ($architecture in @('x64', 'arm64')) {
-            $installer = "release-assets/Weasel-RS-$env:BUILD_VERSION-$architecture-setup.exe"
-            $mini = "release-assets/Weasel-RS-$env:BUILD_VERSION-$architecture-mini-setup.exe"
-            $installer
-            "$installer.sha256"
-            $mini
-            "$mini.sha256"
-            "$mini.edSignature"
-          }
-          foreach ($file in $assets) {
-            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing release asset: $file" }
-          }
-          gh release view $env:RELEASE_TAG --json id
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $env:RELEASE_TAG --verify-tag --draft --title $env:RELEASE_TAG --notes ''
-            if ($LASTEXITCODE -ne 0) { throw 'Unable to create release draft.' }
-          }
-          gh release upload $env:RELEASE_TAG @assets --clobber
-          if ($LASTEXITCODE -ne 0) { throw 'Unable to upload release assets.' }
+          [查看源码](https://github.com/$GH_REPO/tree/$TARGET) · [查看构建和测试](https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID)
+          EOF
+          gh release create "$tag" "${files[@]}" --target "$TARGET" --latest \
+            --title "小狼毫 RS $tag" --notes-file ../notes.md

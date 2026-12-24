@@ -10,7 +10,7 @@
 
 ## 下载安装
 
-1. 打开 [本仓库的安装包下载页](https://github.com/fcxxxz/weasel-rs/releases)，在 **Assets** 中下载与系统匹配的完整版。常见的 Intel 或 AMD 电脑选以 `-x64-setup.exe` 结尾的文件。`.sha256` 是校验文件。
+1. 打开 [本仓库的安装包下载页](https://github.com/fcxxxz/weasel-rs/releases/latest)，在 **Assets** 中下载与系统匹配的完整版。常见的 Intel 或 AMD 电脑选以 `-x64-setup.exe` 结尾的文件。`.sha256` 是校验文件。
 2. **双击下载的安装包**，确认 Windows 的管理员权限提示。阅读并接受许可协议后，按向导继续。
 3. **安装目录**用于存放程序。首次安装建议保留默认位置 `C:\Program Files\Weasel-RS`，也可以点“浏览”选择其他空文件夹。升级时自动沿用原安装目录。
 4. **数据目录**用于保存当前 Windows 用户的 Rime 词典、输入方案和配置。默认位置为 `%APPDATA%\Weasel-RS\Rime`。如果要使用其他位置已有的词典和配置，点“浏览”选中存放它们的文件夹。升级时可点“恢复原目录”撤销本次选择。**更换目录不会自动复制旧数据**，卸载也会保留数据。
@@ -41,6 +41,12 @@ Rime 配置决定输入法的输入方案与交互，见 [Rime定制指南](http
 
 小狼毫通过 wasm 提供自定义皮肤接口，但目前并不保证接口稳定。
 `themes/wasm/` 下包括 SDK 及自带主题源码，可供参考。
+
+## 自动构建与上游同步
+
+推送到 `master` 后，GitHub Actions 会运行 Windows 测试，构建 x64 和 ARM64 的完整版、Mini 版，并校验安装包。全部通过后自动发布带独立版本号的 [Release](https://github.com/fcxxxz/weasel-rs/releases)。拉取请求只做检查和构建。
+
+[上游同步](https://github.com/fcxxxz/weasel-rs/actions/workflows/sync-upstream.yml) 每小时检查一次 `ksqsf/weasel-rs` 的 `master`。有新提交时先在临时分支合并，测试和打包通过后再更新主分支并发布。发生冲突、上游修改工作流或验证失败时暂停同步，通过 GitHub Issue 通知维护者。可在 Actions 页面选择 **Sync upstream → Run workflow** 手动重试。
 
 <details>
 <summary>开发者选项 · 从源码构建</summary>
