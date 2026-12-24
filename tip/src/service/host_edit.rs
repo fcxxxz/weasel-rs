@@ -3,7 +3,20 @@
 //! TSF 禁止在 `OnEndEdit` 回调期间发起新的写 edit session，因此这里只记录待收尾状态，
 //! 由更新窗口在回调返回后统一完成清理。
 use super::*;
+use crate::bindings::GUID_PROP_INPUTSCOPE;
 use composition::{Uncommitted, is_deleted_by_host, is_outside};
+
+/// 判断宿主是否通过 `OnAttrsChange` 等方式改变了 InputScope。
+fn is_scope_changed(record: &ITfEditRecord) -> Result<bool> {
+    let properties: [*const GUID; 1] = [&GUID_PROP_INPUTSCOPE];
+    let ranges = unsafe {
+        record.GetTextAndPropertyUpdates(0, properties.as_ptr(), properties.len() as u32)?
+    };
+    let mut range = None;
+    let mut fetched = 0;
+    unsafe { ranges.Next(1, &mut range, &mut fetched) }.ok()?;
+    Ok(fetched > 0)
+}
 
 impl TextService {
     pub(super) fn on_host_edit(
@@ -23,7 +36,13 @@ impl TextService {
             .map(|record| unsafe { record.GetSelectionStatus() })
             .transpose()?
             .is_some_and(|changed| changed.as_bool());
-        if selection_changed {
+        let scope_changed = record
+            .to_owned()
+            .is_some_and(|record| is_scope_changed(&record).unwrap_or(true));
+        if scope_changed {
+            state.secure_field_stale.store(true, Ordering::Release);
+        }
+        if selection_changed || scope_changed {
             self.queue_secure_field_probe(&state)?;
         }
         if state.editing.load(Ordering::Acquire) || !self.is_focused(&state)? {
@@ -31,7 +50,12 @@ impl TextService {
         }
         // 宿主未提供有效选区时无法判断是否发生光标移动，按未移动处理
         let caret_moved = selection_changed && self.remember_caret(&state, ec).unwrap_or(false);
-        let Some(composition) = self.lock(&state.composition)?.clone() else {
+        let composition = self.lock(&state.composition)?.clone();
+        // 组字期间本 TIP 写入 preedit 也会触发本回调，因此只在宿主移动了光标时才需重新探测
+        if composition.is_none() || caret_moved {
+            state.secure_field_stale.store(true, Ordering::Release);
+        }
+        let Some(composition) = composition else {
             // 尚未写入宿主的待提交内容属于移动前的光标位置，需在此放弃，对应 `HostText.tla` 中的 `MoveCaret`
             if caret_moved && !self.lock(&self.session)?.is_settled() {
                 self.leave(Uncommitted::Keep)?;
@@ -57,17 +81,12 @@ impl TextService {
         terminated: &ITfComposition,
         ec: TfEditCookie,
     ) -> Result<()> {
-        let Some(state) = self.focused_state()? else {
-            return Ok(());
-        };
-        if self.lock(&state.composition)?.as_ref() != Some(terminated) {
-            return Ok(());
+        if let Some(state) = self.focused_state()?
+            && self.lock(&state.composition)?.as_ref() == Some(terminated)
+        {
+            self.leave(Uncommitted::Terminated)?;
         }
-        self.leave(Uncommitted::Keep)?;
-        let leftover = self
-            .lock(&self.leftovers)?
-            .pop_if(|leftover| leftover.composition == *terminated);
-        match leftover {
+        match self.take_leftover(terminated)? {
             Some(leftover) => self.finish(leftover, ec, true),
             None => Ok(()),
         }

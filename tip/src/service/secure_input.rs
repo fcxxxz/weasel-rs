@@ -1,10 +1,10 @@
 //! 在 TSF 读编辑会话中检查当前选区的输入范围，并将密码字段状态保存在文档上下文中。
 use super::*;
 use crate::bindings::{
-    CoTaskMemFree, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
+    CoTaskMemFree, E_NOTIMPL, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
     GUID_PROP_INPUTSCOPE, IS_ALPHANUMERIC_PIN, IS_ALPHANUMERIC_PIN_SET, IS_NUMERIC_PASSWORD,
-    IS_NUMERIC_PIN, IS_PASSWORD, ITfCompartmentMgr, InputScopeManual, TF_DEFAULT_SELECTION,
-    VariantClear,
+    IS_NUMERIC_PIN, IS_PASSWORD, IS_PRIVATE, ITfCompartmentMgr, InputScopeManual,
+    TF_DEFAULT_SELECTION, VariantClear,
 };
 
 /// 宿主未提供、尚未准备好或暂时无法读取 InputScope。
@@ -13,6 +13,8 @@ pub(super) const UNAVAILABLE: u8 = 0;
 const NORMAL: u8 = 1;
 /// 已探测为密码或数字密码字段。
 const SECURE: u8 = 2;
+/// 已探测为要求不记录输入内容的字段，例如浏览器无痕窗口中的输入框。
+const PRIVATE: u8 = 3;
 /// 输入范围数组超过此上限时视为无效的宿主返回值。
 const MAX_INPUT_SCOPES: u32 = 64;
 
@@ -44,6 +46,13 @@ impl SecureProbeSchedule {
         }
         *submitted = true;
         Some(*ticket)
+    }
+
+    /// 为同步探测分配新 ticket，并作废尚未执行的排队请求。
+    fn supersede(&mut self) -> u64 {
+        self.serial = self.serial.wrapping_add(1);
+        self.pending = Some((self.serial, true));
+        self.serial
     }
 
     /// 仅消费当前 ticket ，防止迟到的旧会话清除新请求。
@@ -103,6 +112,7 @@ enum SecureFieldState {
     Unavailable,
     Normal,
     Secure,
+    Private,
 }
 
 impl SecureFieldState {
@@ -111,57 +121,64 @@ impl SecureFieldState {
             Self::Unavailable => UNAVAILABLE,
             Self::Normal => NORMAL,
             Self::Secure => SECURE,
+            Self::Private => PRIVATE,
         }
     }
 }
 
 /// 读取当前选区的应用输入范围属性。
 ///
-/// 查询以选区 range 实际所属的 context 为准。
-fn query_secure_field(context: &ITfContext, ec: TfEditCookie) -> SecureFieldState {
-    let Ok(Some(range)) = selected_range(context, ec) else {
-        return SecureFieldState::Unavailable;
+/// 查询以选区 range 实际所属的 context 为准。无法读取选区，或宿主提供了 `ITfInputScope`
+/// 但读取失败时返回错误，此时不能当作普通输入框处理。
+///
+/// 读取属性失败时返回 `None`：宿主未提供 InputScope 时 `GetValue` 同样返回 `E_FAIL`，两者无法区分。
+fn query_secure_field(context: &ITfContext, ec: TfEditCookie) -> Result<Option<SecureFieldState>> {
+    let Some(range) = selected_range(context, ec)? else {
+        return Ok(None);
     };
     let Ok(property_context) = (unsafe { range.GetContext() }) else {
-        return SecureFieldState::Unavailable;
+        return Ok(None);
     };
     let Ok(property): Result<ITfReadOnlyProperty> =
         (unsafe { property_context.GetAppProperty(&GUID_PROP_INPUTSCOPE) })
     else {
-        return SecureFieldState::Unavailable;
+        return Ok(None);
     };
     let Ok(mut value) = (unsafe { property.GetValue(ec, &range) }) else {
-        return SecureFieldState::Unavailable;
+        return Ok(None);
     };
     let unknown = input_scope_unknown(&mut value);
     unsafe {
         let _ = VariantClear(&mut value);
     }
     let Some(unknown) = unknown else {
-        return SecureFieldState::Unavailable;
+        return Ok(Some(SecureFieldState::Unavailable));
     };
     let Ok(input_scope) = unknown.cast::<ITfInputScope>() else {
-        return SecureFieldState::Unavailable;
+        return Ok(Some(SecureFieldState::Unavailable));
     };
     let mut scopes = std::ptr::null_mut();
     let mut count = 0;
-    if unsafe { input_scope.GetInputScopes(&mut scopes, &mut count) }.is_err() {
-        return SecureFieldState::Unavailable;
+    match unsafe { input_scope.GetInputScopes(&mut scopes, &mut count) }.ok() {
+        Err(error) if error.code() == E_NOTIMPL => return Ok(Some(SecureFieldState::Unavailable)),
+        result => result?,
     }
     let scopes = ScopeBuffer(scopes);
     if count > MAX_INPUT_SCOPES || (count != 0 && scopes.0.is_null()) {
-        return SecureFieldState::Unavailable;
+        return Ok(Some(SecureFieldState::Unavailable));
     }
     let values = if count == 0 {
         &[][..]
     } else {
         unsafe { std::slice::from_raw_parts(scopes.0, count as usize) }
     };
-    if values.iter().copied().any(is_password_scope) {
+    Ok(Some(if values.iter().copied().any(is_password_scope) {
         SecureFieldState::Secure
+    } else if values.contains(&IS_PRIVATE) {
+        SecureFieldState::Private
     } else {
         SecureFieldState::Normal
-    }
+    }))
 }
 
 /// 仅密码和 PIN 范围默认使用直通模式；隐私范围不改变输入模式。
@@ -232,6 +249,8 @@ impl ITfEditSession_Impl for SecureFieldProbe_Impl {
     /// 消费有效探测请求，在 TSF 提供的读 cookie 下查询输入范围并更新状态。
     fn DoEditSession(&self, ec: TfEditCookie) -> Result<()> {
         boundary::guard(None, || {
+            #[cfg(test)]
+            let _scope = super::tests::trace::ReadScope::enter(false);
             let requested = self
                 .state
                 .secure_probe
@@ -241,9 +260,8 @@ impl ITfEditSession_Impl for SecureFieldProbe_Impl {
             if !requested || !self.state.is_same_visit(self.visit) {
                 return Ok(());
             }
-            let secure = query_secure_field(&self.state.context, ec);
             let service = unsafe { &*self.service };
-            service.set_secure_field(&self.state, secure);
+            service.read_secure_field(&self.state, ec);
             Ok(())
         })
     }
@@ -270,9 +288,6 @@ impl TextService {
 
     /// 在 TIP 自有窗口消息中把已排队的探测提交给 TSF。
     pub(super) fn dispatch_secure_field_probes(&self, owner: &IUnknown) -> Result<()> {
-        let Some(tid) = *self.lock(&self.keystroke_client_id)? else {
-            return Ok(());
-        };
         let states = self.lock(&self.contexts)?.clone();
         for state in states {
             if !state.alive.load(Ordering::Acquire) {
@@ -281,36 +296,131 @@ impl TextService {
             let Some(ticket) = self.lock(&state.secure_probe)?.submit() else {
                 continue;
             };
-            let probe: ITfEditSession = SecureFieldProbe {
-                service: self,
-                state: state.clone(),
-                ticket,
-                visit: state.visit.load(Ordering::Acquire),
-                _owner: owner.clone(),
-                _module: ModuleLease::new(),
-            }
-            .into();
-            let result = unsafe {
-                state
-                    .context
-                    .RequestEditSession(tid, &probe, TF_ES_ASYNCDONTCARE | TF_ES_READ)
-            }
-            .and_then(|session| session.ok());
-            if result.is_err() {
-                self.lock(&state.secure_probe)?.take(ticket);
-            }
+            self.request_probe(&state, ticket, TF_ES_ASYNCDONTCARE, owner)?;
         }
         Ok(())
     }
 
+    fn request_probe(
+        &self,
+        state: &Arc<ContextState>,
+        ticket: u64,
+        timing: u32,
+        owner: &IUnknown,
+    ) -> Result<()> {
+        let Some(tid) = *self.lock(&self.keystroke_client_id)? else {
+            return Ok(());
+        };
+        let probe: ITfEditSession = SecureFieldProbe {
+            service: self,
+            state: state.clone(),
+            ticket,
+            visit: state.visit.load(Ordering::Acquire),
+            _owner: owner.clone(),
+            _module: ModuleLease::new(),
+        }
+        .into();
+        let result = unsafe {
+            state
+                .context
+                .RequestEditSession(tid, &probe, timing | TF_ES_READ)
+        }
+        .and_then(|session| session.ok());
+        if result.is_err() {
+            self.lock(&state.secure_probe)?.take(ticket);
+        }
+        Ok(())
+    }
+
+    /// 在把按键交给 Rime 前确认当前输入框类型，结果过期时尝试同步探测一次。
+    ///
+    /// 返回 `false` 表示宿主暂不允许读取、无法排除密码框，按键应交还宿主处理；此时会先放弃未完成的输入。
+    pub(super) fn confirm_field(
+        &self,
+        state: &Arc<ContextState>,
+        owner: &IUnknown,
+    ) -> Result<bool> {
+        let is_stale = || state.secure_field_stale.load(Ordering::Acquire);
+        if !is_stale() {
+            return Ok(true);
+        }
+        let ticket = self.lock(&state.secure_probe)?.supersede();
+        self.request_probe(state, ticket, TF_ES_SYNC, owner)?;
+        if !is_stale() {
+            return Ok(true);
+        }
+        self.queue_secure_field_probe(state)?;
+        if self
+            .lock(&self.session)?
+            .policy()
+            .allow_rime_in_secure_fields
+        {
+            return Ok(true);
+        }
+        let is_composing = self.lock(&state.composition)?.is_some();
+        if is_composing || !self.lock(&self.session)?.is_settled() {
+            // 待写入的内容也要放弃，否则之后会写进密码框
+            self.leave(composition::Uncommitted::Discard)?;
+            self.finish_leftovers(owner)?;
+        }
+        Ok(false)
+    }
+
+    /// 使用已有的 edit cookie 更新字段状态；读取失败时结果保持过期，由后续按键或写入重试。
+    fn read_secure_field(&self, state: &ContextState, ec: TfEditCookie) {
+        match query_secure_field(&state.context, ec) {
+            Ok(Some(secure)) => {
+                state.secure_field_known.store(true, Ordering::Release);
+                self.set_secure_field(state, secure);
+            }
+            // 沿用本次聚焦期间已确认的结果，等待下一次失效通知再重新读取
+            Ok(None) if state.secure_field_known.load(Ordering::Acquire) => {
+                state.secure_field_stale.store(false, Ordering::Release);
+            }
+            Ok(None) => self.set_secure_field(state, SecureFieldState::Unavailable),
+            Err(error) => crate::rpc_diagnostics::report("input-scope-read", None, error),
+        }
+    }
+
+    /// 判断当前输入框是否允许写入 Rime 的输出，结果过期时用 `ec` 重新读取。
+    ///
+    /// 宿主延后批准 edit session 时，即使 TSF context 和光标未变，输入框也可能已变成密码框。
+    /// 因密码框或探测失败而禁止写入时，调用方按 WeaselIpc 的 `Blur` 结束当前逻辑输入上下文。
+    pub(super) fn accepts_output(&self, state: &ContextState, ec: TfEditCookie) -> Result<bool> {
+        let is_stale = || state.secure_field_stale.load(Ordering::Acquire);
+        if is_stale() {
+            self.read_secure_field(state, ec);
+        }
+        let is_allowed = self
+            .lock(&self.session)?
+            .policy()
+            .allow_rime_in_secure_fields;
+        Ok(is_allowed || !(is_stale() || self.is_password_field(state)))
+    }
+
+    /// 判断当前是否处于密码框且用户未手动解除直通。
+    fn is_password_field(&self, state: &ContextState) -> bool {
+        self.secure_mode.load(Ordering::Acquire)
+            || (state.secure_field.load(Ordering::Acquire) == SECURE
+                && !state.secure_user_override.load(Ordering::Acquire))
+    }
+
     /// 原子更新字段状态；只有状态实际变化时才通知更新窗口重新协调输入。
     fn set_secure_field(&self, state: &ContextState, secure: SecureFieldState) {
+        state.secure_field_stale.store(false, Ordering::Release);
         let next = secure.stored();
         if state.secure_field.swap(next, Ordering::AcqRel) == next {
             return;
         }
         state.secure_user_override.store(false, Ordering::Release);
         self.wake();
+    }
+
+    /// 判断 Rime 是否不应从当前输入框学习用户词；探测结果过期时按隐私输入框处理。
+    pub(super) fn is_private_field(&self, state: &ContextState) -> bool {
+        self.secure_mode.load(Ordering::Acquire)
+            || state.secure_field_stale.load(Ordering::Acquire)
+            || matches!(state.secure_field.load(Ordering::Acquire), SECURE | PRIVATE)
     }
 
     /// 判断安全策略是否要求绕过 Rime。
@@ -325,10 +435,7 @@ impl TextService {
             .lock(&self.session)?
             .policy()
             .allow_rime_in_secure_fields;
-        Ok(!allowed
-            && (self.secure_mode.load(Ordering::Acquire)
-                || (state.secure_field.load(Ordering::Acquire) == SECURE
-                    && !state.secure_user_override.load(Ordering::Acquire))))
+        Ok(!allowed && self.is_password_field(state))
     }
 
     /// 密码范围的默认直通允许用户解除；宿主禁用及全局安全模式不可解除。
@@ -345,8 +452,7 @@ impl TextService {
         };
         let bypass = self.should_bypass_secure_field(&state)?;
         if !state.secure_bypass_active.swap(bypass, Ordering::AcqRel) && bypass {
-            self.lock(&self.tested_key)?.take();
-            self.leave(composition::Uncommitted::Keep)?;
+            self.leave(composition::Uncommitted::Discard)?;
             self.finish_leftovers(owner)?;
         }
         Ok(())
@@ -356,6 +462,42 @@ impl TextService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// 旧探测会话的 `DoEditSession` 和 `Drop` 可能在新请求提交前后乱序到达，均不得消费新 ticket。
+        #[test]
+        fn late_probe_cannot_consume_a_new_ticket(
+            serial in prop_oneof![Just(u64::MAX), any::<u64>()],
+            steps in prop::collection::vec((any::<bool>(), any::<bool>(), any::<proptest::sample::Index>()), 2..40),
+        ) {
+            let mut probes = SecureProbeSchedule { serial, pending: None };
+            let mut stale = Vec::new();
+            for (submit, sync, index) in steps {
+                let Some(ticket) = probes.queue() else {
+                    return Err(TestCaseError::fail("旧请求仍占用队列"));
+                };
+                prop_assert_eq!(probes.queue(), None);
+                if submit {
+                    prop_assert_eq!(probes.submit(), Some(ticket));
+                }
+                let current = if sync {
+                    stale.push(ticket);
+                    probes.supersede()
+                } else {
+                    ticket
+                };
+                if !stale.is_empty() {
+                    prop_assert!(!probes.take(stale[index.index(stale.len())]));
+                }
+                prop_assert_eq!(probes.submit(), (!submit && !sync).then_some(ticket));
+                prop_assert_eq!(probes.submit(), None);
+                prop_assert!(probes.take(current));
+                prop_assert!(!probes.take(current));
+                stale.push(current);
+            }
+        }
+    }
 
     #[test]
     fn private_scope_does_not_request_password_mode() {

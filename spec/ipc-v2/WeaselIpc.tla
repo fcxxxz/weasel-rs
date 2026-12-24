@@ -38,7 +38,7 @@ FaultLimit == IF Damage = "view" THEN MaxConn - 1 ELSE MaxConn
 
 VARIABLES
   \* 外部环境
-  kind,       \* "P" 拼音/码表输入字母，"S" 选字键（空格、数字、标点），
+  kind,       \* "P" 拼音/码表字母，"R" 字母 auto-repeat，"S" 选字键（空格、数字、标点），
               \* "A" 英文字母（TIP 确知当前处于英文模式，且队列中没有可能切换模式的输入），
               \* "C" 支持重放的控制键（Enter、方向键等），
               \* "X" 带 Ctrl/Alt/Win 的组合键；若无法原生透传给宿主则只能丢弃，
@@ -103,7 +103,8 @@ hist  == <<chosen, lostSent>>
 ----------------------------------------------------------------------------
 Range(s) == {s[i] : i \in 1..Len(s)}
 Max(a, b) == IF a > b THEN a ELSE b
-IsText(k)     == kind[k] \in {"P", "S", "A"}
+IsLetter(k)   == kind[k] \in {"P", "R"}
+IsText(k)     == IsLetter(k) \/ kind[k] \in {"S", "A"}
 IsControl(k)  == kind[k] \in {"C", "X"}
 IsPick(k)     == kind[k] \in {"S", "M"}
 IsEvent(k)    == kind[k] \in {"E", "M", "D", "U"}
@@ -122,7 +123,14 @@ Flat(q) == IF q = <<>> THEN <<>> ELSE Head(q).ks \o Flat(Tail(q))
 Up      == phase = "up"
 Orphan  == phase = "down" /\ opened
 behind  == confirmed < cancelSeq
-Full    == Len(pending) + Cardinality(passes) >= Window
+InFlight == Len(pending) + Cardinality(passes)
+Full    == InFlight >= Window
+
+\* 预留 3 个窗口槽位，分别给当前字母释放及下一次选字键的按下与释放；仅限流 composition 中的字母 auto-repeat。
+RepeatReserve == 3
+Reserved == InFlight + RepeatReserve >= Window
+HasLetters == preedit # <<>> \/ \E k \in Range(pending) : IsLetter(k)
+Throttle(k) == kind[k] = "R" /\ ~bypass /\ Reserved /\ HasLetters
 
 \* 输出队列的预留占用量，包含已接收输入未来可能产生的输出项：排队中的非事件按键和当前
 \* composition 中的 preedit 各计 1 项，事件本身最多促使已有 preedit 上屏，不额外占用。
@@ -140,7 +148,7 @@ InHand == IF osq # <<>> /\ ~Head(osq).inj THEN <<Head(osq).k>> ELSE <<>>
 \* 必须按放弃整段 composition 处理。如果只悄悄丢弃选字键，后续切换输入框时会把未转换的原始输入（如“a”）留在框里。
 PickBlocked ==
   /\ ~Room /\ InHand # <<>> /\ kind[InHand[1]] = "S" /\ "PickJustDropped" \notin Bugs
-  /\ preedit # <<>> \/ \E k \in Range(pending) : kind[k] = "P"
+  /\ HasLetters
 
 \* 先追加待输出项 items，再放行按键 k（仅在按键回调中调用）。如果前面还有未写入的输出，
 \* 就不能直接原生透传。TIP 会先尝试向宿主申请在当前回调中同步写入待输出文本；若获准，则可直接原生透传 k，无需重放。
@@ -164,7 +172,7 @@ Emit(items) ==
 \* 由于 TIP 不感知具体输入方案，所有非字母的可打印按键均视为选字键。
 Picks(q) == {j \in 1..Len(q) :
                /\ IsPick(q[j]) /\ "PickedKeepsRaw" \notin Bugs
-               /\ preedit # <<>> \/ \E i \in 1..(j - 1) : kind[q[i]] = "P"}
+               /\ preedit # <<>> \/ \E i \in 1..(j - 1) : IsLetter(q[i])}
 Kept(q) ==
   IF Picks(q) = {} THEN preedit \o Texts(q)
   ELSE LET last == CHOOSE j \in Picks(q) : \A i \in Picks(q) : i <= j
@@ -361,18 +369,20 @@ DeliverEvent == \E k \in Keys :
   /\ UNCHANGED <<kind, aim, typed, ctx, waiting, preedit, muted, raw, refusals,
                  applied, confirmed, link, srv, s2c, cand, count>>
 
-\* 输出队列已满时拒收新按键（类似键盘缓冲区满）。只丢弃最新到达的按键，以保证已接收的内容完整无缺。
+\* 输出队列已满或触发字母 auto-repeat 限流时拒收新按键，只丢弃当前按键以保住已接收内容。
 \* 之后用户再按 Enter 仍会正常送出：与文本被宿主拒绝时一样，只拦截丢弃发生时 TIP 已收到的控制键，
 \* 因为此时用户已经能从界面看到内容缺失。
 Overflow == \E k \in Keys :
   /\ "FullBlocks" \notin Bugs
-  /\ Take(k) /\ ~IsEvent(k) /\ (~Room \/ "DropEarly" \in Bugs) /\ ~PickBlocked /\ Ignore(k)
+  /\ Take(k) /\ ~IsEvent(k)
+  /\ ~Room \/ Throttle(k) \/ "DropEarly" \in Bugs
+  /\ ~PickBlocked /\ Ignore(k)
   /\ UNCHANGED <<kind, aim, typed, ctx, waiting, preedit, muted, raw, refusals,
                  applied, confirmed, bypass, link, srv, s2c, extra, count>>
 
-\* 当协议窗口已满且 pending 非空时，由 GiveUp 连同当前按键一并处理。
+\* 协议窗口已满且 pending 非空时，未限流的按键由 GiveUp 连同队列一并处理。
 DeliverKey == \E k \in Keys :
-  /\ Take(k) /\ ~IsEvent(k)
+  /\ Take(k) /\ ~IsEvent(k) /\ ~Throttle(k)
   /\ \/ \* 前文曾被宿主拒绝：该控制键禁止再送出
         /\ k \in muted /\ Ignore(k) /\ UNCHANGED <<waiting, bypass>>
      \/ /\ k \notin muted /\ UNCHANGED dropped
@@ -392,7 +402,7 @@ DeliverKey == \E k \in Keys :
               /\ ~bypass /\ ~Full /\ preedit = <<>> /\ OnlyEvents(pending)
               /\ behind \/ pending # <<>> \/ (kind[k] = "X" /\ outq[ctx] # <<>>)
               /\ \/ pending = <<>> /\ IsText(k) /\ Queue(k)
-                 \/ /\ kind[k] # "P" /\ EmitThenPass(<<>>, k)
+                 \/ /\ ~IsLetter(k) /\ EmitThenPass(<<>>, k)
                     /\ cancelSeq' = k /\ Send(Input(k, k))
                     /\ IF "EventsStuck" \in Bugs
                        THEN /\ passes' = IF Up THEN passes \cup {k} ELSE passes
@@ -427,7 +437,7 @@ SyncTimeout ==
   /\ LET k == pending[1] IN
      \/ /\ preedit # <<>> \/ IsText(k)
         /\ UNCHANGED <<pending, doc, outq, passes, cancelSeq, c2s>>
-     \/ /\ preedit = <<>> /\ kind[k] # "P" /\ pending' = <<>>
+     \/ /\ preedit = <<>> /\ ~IsLetter(k) /\ pending' = <<>>
         /\ EmitThenPass(<<>>, k)
         /\ passes' = IF Up THEN passes \cup {k} ELSE passes
         /\ IF "PassWithoutCancel" \in Bugs
@@ -554,7 +564,7 @@ RecvProbe ==
 \* Server 已切换到新 session，但宿主线程仍在同步等待一个会留下 preedit 的按键：先解除同步等待。
 \* 真正的放弃逻辑交由定时器或下一个按键回调执行，届时才能获知后续是否紧跟着选字键。
 WaitIsVain == /\ waiting /\ "EnterAfterRaw" \notin Bugs
-              /\ preedit # <<>> \/ kind[pending[1]] = "P"
+              /\ preedit # <<>> \/ IsLetter(pending[1])
 StopWaiting ==
   /\ s2c # <<>> /\ Head(s2c).t = "attached" /\ sid \notin {0, Head(s2c).sid}
   /\ WaitIsVain /\ waiting' = FALSE
@@ -662,7 +672,7 @@ Reactions(k, base, h, now) ==
        [] kind[k] = "D" -> R(TRUE, <<>>, base, {now})
           \* 释放 Shift 可能切换中英文模式；如果引擎之前没见过对应的按下，Server 不会把释放交给引擎
        [] kind[k] = "U" -> R(TRUE, <<>>, base, IF h THEN anyMode ELSE {now})
-       [] kind[k] = "P" -> letter
+       [] IsLetter(k) -> letter
        [] kind[k] = "S" -> letter \cup quiet({now})
        [] IsControl(k) -> quiet({now}) \cup R(FALSE, base, <<>>, anyMode)
           \* 引擎不消费英文字母，也不会拦截它
@@ -786,7 +796,7 @@ Host   == \/ \E c \in 1..MaxCtx : Grant(c) \/ OutputTimeout(c) \/ LoseTail(c)
           \/ Inject \/ InjectLost \/ DeliverInjected \/ Deliver
 
 \* 历史辅助变量：仅记录用户客观操作与信道丢包，不影响协议状态转移。
-Letters(q) == {k \in Range(q) : kind[k] = "P"}
+Letters(q) == {k \in Range(q) : IsLetter(k)}
 History ==
   /\ chosen' =
        LET k     == lastKey'
@@ -844,7 +854,8 @@ LiveSpec     == Spec /\ LocalFairness /\ ServerFairness
 ----------------------------------------------------------------------------
 \* 精化映射：尚未写入宿主的待输出内容在理想模型中视为已写入；Server 与传输信道对用户不可见。
 Ideal == INSTANCE InputMethod WITH
-  full <- ~Room, CanFill <- TRUE,
+  capacity <- IF ~Room THEN "full" ELSE IF Reserved THEN "reserved" ELSE "open",
+  CanFill <- TRUE,
   unsent <- Range(Flat(outq[ctx])),
   offer <- [c \in 1..MaxCtx |-> IF outq[c] = <<>> THEN {} ELSE Range(Head(outq[c]).ks)],
   queue <- pending, comp <- preedit,
@@ -881,14 +892,14 @@ DropsJustified == [][\A k \in dropped' \ dropped :
   \/ ctx' # ctx                             \* 切换了输入框
   \/ Refused(k)                             \* 已提交给宿主，但宿主拒绝接受
   \/ kind[k] = "X" /\ k \in Range(Flat(outq[ctx]))   \* 组合键无法原生透传给宿主
-  \/ /\ k = lastKey' /\ lastKey' # lastKey  \* 刚收到该输入，但输出队列已满
-     /\ Load >= OutCap \/ k \in muted       \*   或因前文被宿主拒绝而被禁发
+  \/ /\ k = lastKey' /\ lastKey' # lastKey  \* 输出已满、auto-repeat 限流或因前文被拒而禁发
+     /\ Load >= OutCap \/ Throttle(k) \/ k \in muted
   \/ /\ (bypass' /\ ~bypass) \/ sid' # sid  \* 引擎未返回结果（进入 bypass 或重建 session）
         \* 控制键仅在仍有 composition 或未决按键时一并丢弃，字母仅在其后按过选字键时才允许丢弃
      /\ \/ IsControl(k) /\ Composing
         \/ \E p \in dropped' \ dropped : p >= k /\ IsPick(p)]_vars
 \*    此外，引擎绝不会拦截吞掉输入字母或英文字母。
-LettersNotSwallowed == \A k \in swallowed : kind[k] \notin {"P", "A"}
+LettersNotSwallowed == \A k \in swallowed : ~IsLetter(k) /\ kind[k] # "A"
 
 \* 5. 最终状态一致：当通道中没有在途消息时，两端的 preedit/composition、模式与取消水位必须一致。
 \*    断言引擎认为仍处于按下状态的物理键，在输入 k 之前确实尚未释放。
@@ -926,7 +937,7 @@ ClickOnShown ==
 \*     放弃等待或重建 session 时，正在按键回调中处理的选字键也计入在内。
 PickedNeverRaw == chosen \cap raw = {}
 PickInHand == [][((~bypass /\ bypass') \/ sid' # sid) /\ InHand # <<>> /\ kind[InHand[1]] = "S"
-                 => \A k \in raw' \ raw : kind[k] # "P"]_vars
+                 => \A k \in raw' \ raw : ~IsLetter(k)]_vars
 
 \* 11. 候选窗资格有效：具备候选窗显示资格时，TIP 必然仍处于 composition 或有排队输入；取消后不会靠旧输入重新获得资格。
 CandidatesCurrent == Licensed => preedit # <<>> \/ pending # <<>>
@@ -1006,7 +1017,7 @@ NeverEventAhead   == ~(\E e \in swallowed, k \in Range(doc[1]) :
 NeverWindowFull   == ~(Full /\ pending = <<>>)
 NeverPickOverflow == [][~(GiveUp /\ Full /\ InHand # <<>> /\ IsPick(InHand[1])
                           /\ lastKey' = InHand[1])]_vars
-NeverPickDropped  == ~(\E k, s \in dropped : k < s /\ kind[k] = "P" /\ IsPick(s))
+NeverPickDropped  == ~(\E k, s \in dropped : k < s /\ IsLetter(k) /\ IsPick(s))
 NeverMuted        == ~(muted \cap dropped # {})
 NeverPickBlocked  == ~(~waiting /\ PickBlocked)
 NeverOutputFull   == ~(~Room /\ InHand # <<>> /\ ~IsEvent(InHand[1]))

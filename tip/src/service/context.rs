@@ -32,12 +32,18 @@ pub(super) struct ContextState {
     pub shows_text: AtomicBool,
     /// 是否已请求异步读写 edit session 且尚未执行。
     pub edit_requested: AtomicBool,
+    /// `StartComposition` 被拒后是否已安排过一次延迟重试，避免持续拒写时自旋。
+    pub start_refused: AtomicBool,
     /// 此上下文待处理的布局通知计划。
     pub layout: Mutex<layout::LayoutSchedule>,
     /// 是否正由 TSF 编辑会话修改。
     pub editing: AtomicBool,
     /// 安全输入策略探测结果；取值定义于 `secure_input` 模块。
     pub secure_field: AtomicU8,
+    /// 上次安全字段探测结果是否已过期；为 `true` 时需重新探测后才能把按键交给 Rime。
+    pub secure_field_stale: AtomicBool,
+    /// 本次聚焦期间是否已成功读取过输入框类型。
+    pub secure_field_known: AtomicBool,
     /// 此上下文安全输入属性的探测计划。
     pub secure_probe: Mutex<secure_input::SecureProbeSchedule>,
     /// 当前是否已启用安全输入绕过策略。
@@ -149,9 +155,12 @@ impl TextService {
             caret_requested: AtomicBool::new(false),
             shows_text: AtomicBool::new(false),
             edit_requested: AtomicBool::new(false),
+            start_refused: AtomicBool::new(false),
             layout: Mutex::default(),
             editing: AtomicBool::new(false),
             secure_field: AtomicU8::new(secure_input::UNAVAILABLE),
+            secure_field_stale: AtomicBool::new(true),
+            secure_field_known: AtomicBool::new(false),
             secure_probe: Mutex::default(),
             secure_bypass_active: AtomicBool::new(false),
             secure_user_override: AtomicBool::new(false),
@@ -192,7 +201,12 @@ impl TextService {
         owner: &IUnknown,
     ) -> Result<()> {
         let id = next.as_ref().map(|state| state.id);
+        let returned = self.lock(&self.focus_lost_at)?.take().is_some();
         if *self.lock(&self.focused_context)? == id {
+            if returned && let Some(state) = next {
+                state.secure_field_stale.store(true, Ordering::Release);
+                let _ = self.request_composition_layout(&state);
+            }
             return Ok(());
         }
         if let Some(previous) = self.focused_state()? {
@@ -203,11 +217,14 @@ impl TextService {
         self.lock(&self.tested_key)?.take();
         if let Some(state) = next {
             state.secure_user_override.store(false, Ordering::Release);
+            state.secure_field_stale.store(true, Ordering::Release);
+            state.secure_field_known.store(false, Ordering::Release);
             self.lock(&state.caret)?.take();
             self.request_caret(&state, owner)?;
         }
         self.lock(&self.session)?.set_focused(id.is_some());
         self.finish_leftovers(owner)?;
+        self.publish_candidates()?;
         self.refresh_language_bar()
     }
 

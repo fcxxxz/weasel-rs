@@ -121,6 +121,12 @@ where
         }
     }
 
+    /// 上一段已提交但宿主拒绝建立新 `composition` 时调用，清除已显示状态与待收尾标记。
+    pub fn preedit_refused(&mut self) {
+        self.shown = None;
+        self.residue = None;
+    }
+
     /// 宿主批准编辑事务后调用，取出当前可连续写入的文本与目标 `preedit`，并视为已写入。
     pub fn edit(&mut self, preedit: Option<&Shown>) -> Option<Edit<Content, Shown>> {
         if !self.needs_edit(preedit) {
@@ -134,10 +140,17 @@ where
         })
     }
 
-    /// 离开当前输入位置时调用，返回应留在原组合范围内的文本；若宿主当前没有 `composition`，未写入的文本直接丢弃。
-    pub fn finish(&mut self, stay: Option<Content>) -> Option<Content> {
-        let mut text = self.take_text();
-        // 队列前部还有未送达的按键时，不能把后续文本提前保留到原位置
+    /// 离开当前输入位置或宿主终止 `composition` 时调用，返回应留在原组合范围内的文本；若宿主当前没有 `composition`，返回 `None`。
+    ///
+    /// `ended_by_host` 为 `true` 时会一并取出队列前部未写入的文本；为 `false` 时丢弃未写入的排队输出，仅保留原范围内容。
+    pub fn finish(&mut self, stay: Option<Content>, ended_by_host: bool) -> Option<Content> {
+        let mut text = if ended_by_host {
+            self.take_text()
+        } else {
+            self.drop_queued_raw();
+            self.take_residue()
+        };
+        // Blur 时仍有未写入的输出，或终止回调中仍有待补发的按键，后续 preedit 一并丢弃
         if self.waiting.is_empty() {
             text.extend(stay);
         }
@@ -211,18 +224,29 @@ where
             };
             refused = true;
             // 超时文本不再提交，也不能改写为其他内容；后续仅处理宿主中原本已显示的 preedit
-            if keeps_shown && self.residue == Some(Residue::Queued) {
-                self.residue = Some(Residue::Leave);
+            if keeps_shown {
+                self.drop_queued_raw();
             }
         }
         refused
     }
 
-    fn take_text(&mut self) -> Content {
-        let mut text = match (self.residue.take(), &self.shown) {
+    /// 排队的原始输入可能包含未显示的后续按键，丢弃时只留下原范围的内容。
+    fn drop_queued_raw(&mut self) {
+        if self.residue == Some(Residue::Queued) {
+            self.residue = Some(Residue::Leave);
+        }
+    }
+
+    fn take_residue(&mut self) -> Content {
+        match (self.residue.take(), &self.shown) {
             (Some(Residue::Leave), Some(shown)) => shown.raw(),
             _ => Content::default(),
-        };
+        }
+    }
+
+    fn take_text(&mut self) -> Content {
+        let mut text = self.take_residue();
         while let Some(Waiting {
             item: Item::Text { text: next, .. },
             ..
@@ -235,3 +259,6 @@ where
         text
     }
 }
+
+#[cfg(test)]
+mod refinement;

@@ -126,9 +126,12 @@ message Key {
   // 只有当对应的按下事件（key down）被当前会话拦截且期间未发生取消时，TIP 才会发送释放事件，且不同步等待其结果。
   // 同样地，若某按键在取消之后仍被持续按住，其产生的自动重复事件也不会发送，避免引擎误判为一次全新的按下。
   bool released = 3;
+  // 标记当前输入框是否要求输入法不记录输入内容（如浏览器无痕窗口）；仅对按下事件有效，旧版 TIP 不发送，视为 false。
+  bool is_private = 4;
 }
 
-// 显式切换中英文模式。若因连接故障丢失，与普通按键一样不再补偿重发。
+// 显式切换中英文模式。协议层与普通按键一样处理，已取消的请求不再补发。
+// 若宿主的 compartment 仍要求切换，TIP 可用新的 seq 发起另一条 SetMode。
 message SetMode {
   bool ascii_mode = 1;
 }
@@ -216,6 +219,13 @@ message Update {
   // 发送时的最新安全策略，每条 Update 均携带；补发历史结果时同样刷新为最新值。
   // 因此即使该 Update 对应的输入已作废，TIP 仍会采纳其中的策略。
   Policy policy = 9;
+  // 当前页的候选列表，供 TIP 通过 TSF UIElement 接口提供给自行绘制 UI 的宿主。
+  CandidatePage candidate_page = 10;
+}
+
+message CandidatePage {
+  repeated string candidates = 1;
+  uint32 selected = 2;
 }
 
 message Composition {
@@ -228,6 +238,15 @@ message Composition {
   // 当前候选列表的版本号：记录最后一次变更候选列表的输入序号（seq）。
   // 按键释放等不改变候选列表的输入不会递增此字段，防止按键抬起后导致随后的鼠标选词被误判为过期。
   uint64 candidates_seq = 4;
+  // preedit 由 Renderer 显示（此时 preedit 字段为空）时的实际内容。
+  // 宿主通过 TSF UIElement 接口隐藏外部候选窗后，TIP 改为将其写入文档。
+  RendererPreedit renderer_preedit = 5;
+}
+
+message RendererPreedit {
+  string text = 1;
+  // 按 UTF-16 code unit 计算的光标偏移量。
+  uint32 cursor_utf16 = 2;
 }
 
 message Policy {

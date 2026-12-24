@@ -19,7 +19,10 @@ impl TextService {
     }
 
     pub(super) fn after_callback(&self, owner: &IUnknown) -> Result<()> {
+        let focus_time_left = self.check_focus_return(owner)?;
         self.finish_leftovers(owner)?;
+        // 先同步 UIElement 以确认宿主是否自绘候选，否则后续写入文本上报位置时会误弹候选窗
+        self.publish_candidates()?;
         if let Some(state) = self.focused_state()? {
             self.request_edit(&state, owner)?;
             self.request_caret(&state, owner)?;
@@ -29,6 +32,7 @@ impl TextService {
         }
         self.refresh_language_bar()?;
         let time_left = self.lock(&self.session)?.arm();
+        let time_left = time_left.into_iter().chain(focus_time_left).min();
         if let Some(window) = self.lock(&self.update_window)?.as_ref() {
             window.set_deadline(time_left);
         }

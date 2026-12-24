@@ -224,7 +224,7 @@ fn typing_without_a_pause_does_not_replace_the_link() -> Result<(), TestCaseErro
 }
 
 /// 定向覆盖随机序列难以命中的场景：前序文本因宿主拒绝而超时丢弃时，
-/// 后续仍在等待引擎结果的 Enter 键不能再补发给宿主。
+/// 只禁止补发此前排队的 Enter，拒绝后新按下的 Enter 仍应送达。
 #[test]
 fn enter_waiting_for_the_engine_is_not_sent_after_refusal() -> Result<(), TestCaseError> {
     let typed = |kind, fate| Step::Type { kind, fate };
@@ -233,7 +233,7 @@ fn enter_waiting_for_the_engine_is_not_sent_after_refusal() -> Result<(), TestCa
         handled,
     };
     let half = Step::Elapse(OUTPUT_TIMEOUT / 2);
-    Desk::new().run(&[
+    let delivered = Desk::new().run(&[
         Step::Connect,
         typed(KeyKind::Letter, Fate::Commit),
         deliver(2),
@@ -241,7 +241,11 @@ fn enter_waiting_for_the_engine_is_not_sent_after_refusal() -> Result<(), TestCa
         typed(KeyKind::Control, Fate::Refuse),
         deliver(0),
         half,
-    ])
+        typed(KeyKind::Control, Fate::Refuse),
+        deliver(0),
+    ])?;
+    prop_assert_eq!(delivered, [2], "NoSendAfterRefusal");
+    Ok(())
 }
 
 /// 引擎持续忙于其他 TIP 时，定期发回的 `Busy` 通知不能无限延长 `Probe` 的超时期限。

@@ -71,7 +71,8 @@ Expired(c)    == HostFaults /\ outq[c] # <<>> /\ oage[Head(outq[c]).ks[1]] >= Ou
 \* 已到达本地超时阈值、但尚未执行的清理事项
 MustGiveUp == \/ PickBlocked
               \/ pending # <<>> /\ \/ age[Head(pending)] >= GiveUpT
-                                   \/ Full /\ Decided # <<>>
+                                   \/ /\ Full /\ Decided # <<>>
+                                      /\ ~Throttle(Head(Decided)) \/ "RepeatForcesGiveUp" \in Bugs
 Overdue == MustGiveUp \/ \E c \in 1..MaxCtx : Expired(c)
 \* 当前连接已处于停滞状态（TIP 无法直接感知，只能靠超时计时发现）
 Stalled == phase # "down" /\ conn \in unread \cup unsent
@@ -116,7 +117,7 @@ Keep      == /\ UNCHANGED <<age, oage, tDown, tHung, tStart, hung, ready, unread
              /\ StillBusy
 \* 按键或切换输入框时更新停顿计时；非字母按键本身即视为词边界
 Paused    == tPause' = CASE lastKey' # lastKey ->
-                              IF CanResume' /\ kind[lastKey'] # "P" THEN PauseT ELSE 0
+                              IF CanResume' /\ ~IsLetter(lastKey') THEN PauseT ELSE 0
                          [] ctx' # ctx /\ CanResume' -> PauseT
                          [] OTHER -> tPause
 \* 只有对端发回实质性回复才视为有进展。触发 GiveUp 后转为等待取消水位被确认，不重置计时。
@@ -301,9 +302,19 @@ ProbeCompletes == Probing ~> ~Probing
 \* T6. 只要单个按键的往返时间在 GiveUpT 以内，即使 Server 较慢也不会触发放弃等待。
 NeverGivesUp == ~bypass
 
-\* T7. 系统处于可用状态时，用户按下的输入字母一定会被接收并入队等待引擎处理。
+\* T7. 系统可用时，输入字母必然入队（被限流的 auto-repeat 除外）。
 UsableTakesLetter ==
-  [][Usable /\ lastKey' # lastKey /\ kind[lastKey'] = "P" => lastKey' \in Range(pending')]_tvars
+  [][Usable /\ lastKey' # lastKey /\ IsLetter(lastKey') /\ ~Throttle(lastKey')
+     => lastKey' \in Range(pending')]_tvars
+
+\* 窗口仅剩预留槽位时，若 composition 未超时且未切换 session，字母 auto-repeat 只会被丢弃，
+\* 不会取消已接收输入或改动队首计时。
+RepeatPreservesComposition ==
+  [][ /\ lastKey' # lastKey /\ kind[lastKey'] = "R" /\ HasLetters /\ ~bypass
+      /\ InFlight + RepeatReserve >= Window /\ sid' = sid
+      /\ pending = <<>> \/ age[Head(pending)] < GiveUpT
+      => /\ dropped' = dropped \cup {lastKey'}
+         /\ UNCHANGED <<pending, preedit, age, bypass, cancelSeq, passes, doc, outq, c2s>> ]_tvars
 
 \* T8. 一项输出进入队列未满 OutT 时，不会被误判为宿主拒绝而丢弃。
 HostGivenTime ==
@@ -332,7 +343,7 @@ NeverResultRecovered == ~(Replaced(unsent) /\ phase = "attaching" /\ Len(s2c) > 
 \* 重建连接时原 session 租约已过期，切换到新 session
 NeverStallExpired == ~(Replaced(unread \cup unsent) /\ Up /\ sid = 2 /\ expires = 1)
 \* 协议层已满足恢复条件，但用户仍在输入同一个词的字母
-NeverMidWord == ~(CanResume /\ tPause = 0 /\ PauseT > 0 /\ kind[lastKey] = "P")
+NeverMidWord == ~(CanResume /\ tPause = 0 /\ PauseT > 0 /\ IsLetter(lastKey))
 \* 当前无排队输入，仅剩取消水位等待对端确认
 NeverOnlyBehind == ~(Stalled /\ Up /\ pending = <<>> /\ passes = {} /\ behind)
 =============================================================================

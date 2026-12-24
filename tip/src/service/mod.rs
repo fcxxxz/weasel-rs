@@ -7,6 +7,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 mod callbacks;
+mod candidate_list;
 mod composition;
 mod context;
 mod host_edit;
@@ -30,6 +31,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use crate::bindings::{
@@ -83,8 +85,12 @@ pub(crate) struct TextService {
     contexts: Mutex<Vec<Arc<ContextState>>>,
     /// 当前焦点上下文 ID；无焦点时为空。
     focused_context: Mutex<Option<u64>>,
+    /// 组字期间宿主把焦点设为空的时刻；此时 `focused_context` 仍保留原上下文。
+    focus_lost_at: Mutex<Option<Instant>>,
     /// 配对 TSF 测试按键与实际按键回调的单项缓存。
     tested_key: Mutex<Option<key_event::TestedKey>>,
+    /// 当前服务持有 TSF 写锁的回调层数，跨 context 重入时仍有效。
+    write_depth: AtomicU32,
     /// 服务是否已激活并可接收输入。
     activated: AtomicBool,
     /// 释放资源因重入而延后时置位，供后续维护重试。
@@ -97,14 +103,22 @@ pub(crate) struct TextService {
     generation: Arc<AtomicU64>,
     /// 当前聚焦上下文的输入状态机与 Server 连接。
     session: Arc<Mutex<Session>>,
-    /// 最近一个已放行给宿主的补发按键编号，其对应的按键抬起事件也需一并放行。
-    passed_replay: Mutex<Option<u16>>,
+    /// 已放行补发 Down 的标记与激活代次；重复预检仅限同代，Up 可跨代配对。
+    passed_replay: Mutex<Option<(u16, u64)>>,
     /// 已退出但仍等待宿主批准 edit session 收尾的残留 composition 列表。
     leftovers: Mutex<Vec<composition::Leftover>>,
     /// 已持久化写入宿主 compartment 的输入模式缓存，用于避免重复写入。
     remembered_mode: Mutex<Option<Mode>>,
+    /// 已响应宿主标准 compartment 变更而向 Server 请求、但尚未确认的目标输入模式。
+    requested_mode: Mutex<Option<Mode>>,
+    /// 标记正在主动写入标准 compartment，用于忽略由此触发的 `OnChange` 回调。
+    publishing_mode: AtomicBool,
+    /// 标准输入模式 compartment 的事件订阅 cookie。
+    mode_cookies: Mutex<Vec<(GUID, u32)>>,
     /// 用于在 TSF 回调之外请求维护的窗口。
     update_window: Mutex<Option<update_window::UpdateWindow>>,
+    /// 当前通过 TSF UIElement 接口向宿主暴露的候选列表。
+    candidate_list: Mutex<Option<candidate_list::Published>>,
     /// TSF 语言栏对象。
     language_bar: Mutex<Option<Arc<language_bar::LanguageBar>>>,
     /// 当前宿主线程管理器 COM 接口。
@@ -151,7 +165,9 @@ impl TextService {
         Self {
             contexts: Mutex::new(Vec::new()),
             focused_context: Mutex::new(None),
+            focus_lost_at: Mutex::new(None),
             tested_key: Mutex::new(None),
+            write_depth: AtomicU32::new(0),
             activated: AtomicBool::new(false),
             teardown_pending: AtomicBool::new(false),
             tearing_down: AtomicBool::new(false),
@@ -161,7 +177,11 @@ impl TextService {
             passed_replay: Mutex::new(None),
             leftovers: Mutex::new(Vec::new()),
             remembered_mode: Mutex::new(None),
+            requested_mode: Mutex::new(None),
+            publishing_mode: AtomicBool::new(false),
+            mode_cookies: Mutex::new(Vec::new()),
             update_window: Mutex::new(None),
+            candidate_list: Mutex::new(None),
             language_bar: Mutex::new(None),
             thread_mgr: Mutex::new(None),
             thread_mgr_event_sink_cookie: Mutex::new(None),
@@ -185,6 +205,7 @@ impl Drop for TextService {
 #[cfg(test)]
 mod tests {
     mod end_to_end;
+    pub(super) mod trace;
 
     use super::*;
     use std::panic::{AssertUnwindSafe, catch_unwind};

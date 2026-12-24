@@ -118,6 +118,8 @@ fn main() {
             ".weasel.input.v2.Key",
             ".weasel.input.v2.Update",
             ".weasel.input.v2.Composition",
+            ".weasel.input.v2.CandidatePage",
+            ".weasel.input.v2.RendererPreedit",
         ])
         .compile_protos(&["proto/input.proto"], &["proto"])
         .expect("input protocol compiles");

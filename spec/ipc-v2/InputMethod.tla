@@ -9,9 +9,9 @@ EXTENDS Integers, Sequences, FiniteSets
 CONSTANTS
   N, Kinds, MaxCtx,
   HostFaults, \* 宿主可能拒绝输入法已提交的内容
-  CanFill     \* 单独验证本层时，输出队列是否可能堆积到上限
+  CanFill     \* 单独验证本层时，是否可能因容量不足而拒收输入
 VARIABLES
-  kind,     \* 输入事件类型："P" 拼音/码表输入字母，"S" 选字键（空格、数字、标点），
+  kind,     \* 输入事件类型："P" 拼音/码表字母，"R" 字母 auto-repeat，"S" 选字键（空格、数字、标点），
             \* "A" 英文字母，"C" 控制键，"X" 带 Ctrl/Alt/Win 的组合键，
             \* "M" 鼠标选词，"E"/"D"/"U" 不产生文本输出的事件
   ctx,      \* 当前焦点的输入框编号
@@ -21,14 +21,14 @@ VARIABLES
   out,      \* 各个输入框当前已写入的内容
   lost, eaten,
   raw,      \* 最终以原始输入形式留在输入框中的按键集合
-  full,     \* 当前输出队列是否已满（由外部环境决定）
+  capacity, \* 容量状态：open（正常）/ reserved（仅剩预留槽位）/ full（输出已满），由外部环境决定
   offer,    \* 各输入框中当前等待宿主接受的内容集合（由外部环境决定）
   unsent    \* 当前输入框中尚未送达宿主的内容集合（由外部环境决定）
 
 ivars == <<kind, ctx, lastKey, queue, comp, out, lost, eaten, raw>>
 
 Set(s)       == {s[i] : i \in 1..Len(s)}
-IsText(k)    == kind[k] \in {"P", "S", "A"}
+IsText(k)    == kind[k] \in {"P", "R", "S", "A"}
 Texts(s)     == SelectSeq(s, IsText)
 Quiet        == {"E", "D", "U", "M"}    \* 本身不构成文本或普通按键的事件
 Control(k)   == kind[k] \in {"C", "X"}
@@ -39,7 +39,7 @@ Write(ks)    == out' = [out EXCEPT ![ctx] = @ \o ks]
 \* 如果引擎未能返回结果，整段输入都不会上屏，不能退回成原始输入（如“a”）。
 \* 最后一次选字之后输入的字母尚未选字，可以以原始输入形式保留。
 Picks(q) == {j \in 1..Len(q) : /\ kind[q[j]] \in {"S", "M"}
-                               /\ comp # <<>> \/ \E i \in 1..(j - 1) : kind[q[i]] = "P"}
+                               /\ comp # <<>> \/ \E i \in 1..(j - 1) : kind[q[i]] \in {"P", "R"}}
 Kept(q) ==
   IF Picks(q) = {} THEN comp \o Texts(q)
   ELSE LET last == CHOOSE j \in Picks(q) : \A i \in Picks(q) : i <= j
@@ -65,15 +65,16 @@ Pass ==
   /\ queue' = <<>> /\ eaten' = eaten \cup Set(queue)
   /\ UNCHANGED <<kind, ctx, comp, lost, raw>>
 
-\* 直接丢弃无效事件（例如放弃等待期间的事件，或点击已过期候选列表的鼠标选词）。
-\* 其他按键仅在输出队列已满时允许丢弃；若宿主曾拒绝过前文，也可丢弃后续控制键。
-\* 在 composition 期间按下的选字键不能悄悄丢弃，必须按 Abandon 逻辑处理整段输入。
-Choosing(k) == kind[k] = "S" /\ (comp # <<>> \/ \E j \in Set(queue) : kind[j] = "P")
+\* 丢弃无效事件（如放弃等待期间的事件，或过期候选列表的鼠标选词）。
+\* 仅剩预留槽位时可丢弃 composition 中的字母 auto-repeat；输出队列已满时可丢弃其他按键，
+\* 但 composition 期间的选字键不能静默丢弃，必须走 Abandon 处理整段输入。
+HasLetters == comp # <<>> \/ \E j \in Set(queue) : kind[j] \in {"P", "R"}
 Ignore ==
   /\ lastKey < N
   /\ LET k == lastKey + 1 IN
      \/ kind[k] \in Quiet
-     \/ full /\ ~Choosing(k)
+     \/ capacity = "full" /\ ~(kind[k] = "S" /\ HasLetters)
+     \/ capacity = "reserved" /\ kind[k] = "R" /\ HasLetters
      \/ HostFaults /\ Control(k) /\ \E t \in lost : IsText(t)
   /\ lastKey' = lastKey + 1 /\ lost' = lost \cup {lastKey + 1}
   /\ UNCHANGED <<kind, ctx, queue, comp, out, eaten, raw>>
@@ -83,15 +84,15 @@ Ignore ==
 Resolve ==
   /\ queue # <<>> /\ queue' = Tail(queue)
   /\ LET k == Head(queue) IN
-     \/ /\ kind[k] \in {"P", "S"} /\ comp' = Append(comp, k)   \* 继续 composition
+     \/ /\ kind[k] \in {"P", "R", "S"} /\ comp' = Append(comp, k)   \* 继续 composition
         /\ UNCHANGED <<out, eaten>>
-     \/ /\ kind[k] \in {"P", "S"} /\ comp' = <<>>           \* 连同当前按键一起提交上屏
+     \/ /\ kind[k] \in {"P", "R", "S"} /\ comp' = <<>>           \* 连同当前按键一起提交上屏
         /\ Write(Append(comp, k)) /\ UNCHANGED eaten
-     \/ /\ kind[k] \in {"P", "S"} /\ comp # <<>> /\ comp' = <<k>>   \* 顶字上屏，当前按键开启新的 composition
+     \/ /\ kind[k] \in {"P", "R", "S"} /\ comp # <<>> /\ comp' = <<k>>   \* 顶字上屏，当前按键开启新的 composition
         /\ Write(comp) /\ UNCHANGED eaten
      \/ /\ kind[k] \notin Quiet /\ comp' = <<>>             \* 引擎未消费当前按键，原样上屏
         /\ Write(Append(comp, k)) /\ UNCHANGED eaten
-     \/ /\ kind[k] \notin {"P", "A"} /\ eaten' = eaten \cup {k}   \* 选字键、控制键或事件被引擎消费
+     \/ /\ kind[k] \notin {"P", "R", "A"} /\ eaten' = eaten \cup {k}   \* 选字键、控制键或事件被引擎消费
         /\ \/ comp' = comp /\ UNCHANGED out
            \/ comp' = <<>> /\ Write(comp)
   /\ UNCHANGED <<kind, ctx, lastKey, lost, raw>>
@@ -148,15 +149,15 @@ IInOrder  == \A c \in 1..MaxCtx : Rising(Shown(c))
 IOnce     == \A k \in 1..lastKey :
   Cardinality({c \in 1..MaxCtx : k \in Set(Shown(c))})
     + (IF k \in lost THEN 1 ELSE 0) + (IF k \in eaten THEN 1 ELSE 0) = 1
-\* 无宿主故障、输出未满且不切换输入框时，输入字母只可能因为后面按过选字键而被丢弃。
+\* 无宿主故障、容量充足且不切换输入框时，输入字母只可能因为后面按过选字键而被丢弃。
 ILettersKept == ~HostFaults /\ ~CanFill /\ MaxCtx = 1 =>
-  \A k \in lost : kind[k] = "P" => \E s \in lost : s > k /\ kind[s] \in {"S", "M"}
-Fulls    == IF CanFill THEN BOOLEAN ELSE {FALSE}
+  \A k \in lost : kind[k] \in {"P", "R"} => \E s \in lost : s > k /\ kind[s] \in {"S", "M"}
+Capacities == IF CanFill THEN {"open", "reserved", "full"} ELSE {"open"}
 Offers   == IF HostFaults THEN [1..MaxCtx -> SUBSET (1..N)] ELSE {[c \in 1..MaxCtx |-> {}]}
 \* 尚未送达宿主的内容，只在切换输入框（MaxCtx > 1）或包含组合键（"X"）时产生影响
 Unsents  == IF MaxCtx > 1 \/ "X" \in Kinds THEN SUBSET (1..N) ELSE {{}}
-ISpecAll == /\ kind \in [1..N -> Kinds] /\ IInit /\ full \in Fulls /\ offer \in Offers
+ISpecAll == /\ kind \in [1..N -> Kinds] /\ IInit /\ capacity \in Capacities /\ offer \in Offers
             /\ unsent \in Unsents
-            /\ [][INext /\ full' \in Fulls /\ offer' \in Offers /\ unsent' \in Unsents
-                 ]_<<ivars, full, offer, unsent>>
+            /\ [][INext /\ capacity' \in Capacities /\ offer' \in Offers /\ unsent' \in Unsents
+                 ]_<<ivars, capacity, offer, unsent>>
 =============================================================================

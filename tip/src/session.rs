@@ -4,13 +4,16 @@
 
 use std::{
     io,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use weasel_common::input::{
     self, Action, FromServer, Mode, Output, Sender, SessionId, TipId, detach,
-    proto::{ClientFrame, Layout, Policy},
+    proto::{CandidatePage, ClientFrame, Layout, Policy, RendererPreedit},
 };
 use weasel_ipc_core::{
     keyboard::{self, Edit, Keyboard, Reply, Verdict},
@@ -19,7 +22,7 @@ use weasel_ipc_core::{
 
 use crate::{
     bindings::HWND,
-    keyboard::Key,
+    keyboard::{Code, Key},
     link::{Event, Inbox, Link},
 };
 
@@ -43,6 +46,8 @@ pub(crate) struct Preedit {
     pub text: String,
     pub cursor_utf16: usize,
     raw: String,
+    /// preedit 由 Renderer 显示时的实际内容，仅在宿主隐藏外部候选窗时写入文档。
+    in_renderer: Option<RendererPreedit>,
 }
 
 impl keyboard::Preedit for Preedit {
@@ -54,25 +59,39 @@ impl keyboard::Preedit for Preedit {
 }
 
 impl Preedit {
-    /// 从协议的 `Composition` 构造 [`Preedit`]；若光标偏移落在 UTF-16 代理对中间或越界，则向下对齐到前一个有效字符边界。
     fn new(composition: input::Composition) -> Self {
-        let limit = composition.cursor_utf16 as usize;
-        let cursor_utf16 = composition
-            .preedit
-            .chars()
-            .scan(0, |end, character| {
-                *end += character.len_utf16();
-                Some(*end)
-            })
-            .take_while(|&end| end <= limit)
-            .last()
-            .unwrap_or(0);
         Self {
+            cursor_utf16: align_cursor(&composition.preedit, composition.cursor_utf16),
             text: composition.preedit,
-            cursor_utf16,
             raw: composition.raw_input,
+            in_renderer: composition.renderer_preedit,
         }
     }
+
+    /// 将原本由 Renderer 显示的内容改为写入文档。
+    fn into_inline(self) -> Self {
+        match self.in_renderer {
+            Some(RendererPreedit { text, cursor_utf16 }) => Self {
+                cursor_utf16: align_cursor(&text, cursor_utf16),
+                text,
+                raw: self.raw,
+                in_renderer: None,
+            },
+            None => self,
+        }
+    }
+}
+
+/// 若光标偏移落在 UTF-16 代理对中间或越界，则向下对齐到前一个有效字符边界。
+fn align_cursor(text: &str, cursor_utf16: u32) -> usize {
+    text.chars()
+        .scan(0, |end, character| {
+            *end += character.len_utf16();
+            Some(*end)
+        })
+        .take_while(|&end| end <= cursor_utf16 as usize)
+        .last()
+        .unwrap_or(0)
 }
 
 #[cfg(not(test))]
@@ -114,6 +133,8 @@ pub(crate) struct Requests {
 
 pub(crate) struct Session {
     keyboard: Keyboard<Host>,
+    /// 队首唯一在途的补发按键，记录 `SendInput` 标记和状态机内的 ID。
+    pending_replay: Option<(u16, u16)>,
     /// 当前 TIP 实例的随机标识；若生成失败则为 `None`，仅影响 Server 在断线重连后识别同一实例。
     id: Option<TipId>,
     /// 更新窗口当前已设置的下一次定时器截止时间。
@@ -124,8 +145,16 @@ pub(crate) struct Session {
     unavailable: bool,
     policy: Policy,
     requests: Requests,
+    /// 宿主要求切换到的模式及其请求序号；`None` 序号表示尚未成功排队。Server 处理完后清除。
+    mode_request: Option<(Mode, Option<Seq>)>,
+    /// 最近一次 Update 附带的当前页候选，仅在 composition 期间有效。
+    candidates: CandidatePage,
+    /// 宿主是否要求隐藏外部候选窗（自行绘制）；为 `true` 时不上报候选窗锚点。
+    hides_candidates: bool,
     /// 最近一次写入宿主的编辑结果对应的输入序号 `seq`。
     written: Seq,
+    /// 宿主当前显示的 preedit 可由 Renderer 显示时，记录它是否已改为写入文档。
+    is_inline: Option<bool>,
 }
 
 impl Session {
@@ -133,6 +162,7 @@ impl Session {
     pub fn new(mode: Option<Mode>) -> Self {
         Self {
             keyboard: Keyboard::new(mode),
+            pending_replay: None,
             id: TipId::random().ok(),
             armed: None,
             link: Link::default(),
@@ -141,7 +171,11 @@ impl Session {
             unavailable: false,
             policy: Policy::default(),
             requests: Requests::default(),
+            mode_request: None,
+            candidates: CandidatePage::default(),
+            hides_candidates: false,
             written: Seq::default(),
+            is_inline: None,
         }
     }
 
@@ -163,6 +197,11 @@ impl Session {
     /// 返回当前已知的输入模式；尚未与 Server 同步完成时返回 `None`。
     pub fn mode(&self) -> Option<Mode> {
         self.keyboard.mode().copied()
+    }
+
+    /// 判断宿主要求的模式切换是否仍未完成。
+    pub fn is_switching_mode(&self) -> bool {
+        self.mode_request.is_some()
     }
 
     /// 判断当前是否处于稳定态：既没有在途等待处理的按键，也没有尚未写入宿主的编辑内容。
@@ -201,6 +240,11 @@ impl Session {
         self.keyboard
             .deadline()
             .is_some_and(|deadline| deadline <= self.now())
+    }
+
+    #[cfg(test)]
+    pub fn keyboard(&self) -> &Keyboard<Host> {
+        &self.keyboard
     }
 
     /// 仅用于测试：模拟状态机误判连接已断开，但底层命名管道仍保持打开的场景。
@@ -286,6 +330,8 @@ impl Session {
             FromServer::Rejected(_) | FromServer::Unknown => return None,
         };
         let verdict = self.keyboard.receive(message, self.now(), hand);
+        let applied = self.keyboard.applied();
+        self.mode_request.take_if(|(_, seq)| *seq == Some(applied));
         if self.keyboard.take_diverged() {
             self.replace_link();
         }
@@ -299,6 +345,7 @@ impl Session {
         let is_awaited = self.keyboard.awaits(update.seq);
         let result = update.result.map(|Outcome { output, candidates }| {
             if is_awaited {
+                self.candidates = output.candidates;
                 self.requests.open_emoji_panel |= output.open_emoji_panel;
                 self.requests.mode_indicator =
                     output.mode_indicator.or(self.requests.mode_indicator);
@@ -349,7 +396,36 @@ impl Session {
         self.keyboard.disconnected();
     }
 
-    pub fn send_layout(&self, layout: Layout) {
+    /// 返回当前页候选；Renderer 不会显示窗口时返回 `None`。
+    ///
+    /// preedit 由 Renderer 显示时，即使没有候选也会显示窗口，因此仍返回空页，由宿主决定显隐。
+    pub fn candidates(&self) -> Option<&CandidatePage> {
+        let preedit = self.keyboard.preedit()?;
+        (preedit.in_renderer.is_some() || !self.candidates.candidates.is_empty())
+            .then_some(&self.candidates)
+    }
+
+    /// 切换是否隐藏外部候选窗，并在状态变化时重新上报布局以通知 Server。
+    pub fn hide_candidates(&mut self, hides: bool) {
+        if self.hides_candidates != hides {
+            self.hides_candidates = hides;
+            self.requests.composition_layout = true;
+            if hides {
+                // 清空锚点无需读取文档，不能等待宿主批准 edit session
+                self.send_layout(Layout {
+                    applied_seq: self.shown_seq().0,
+                    ..Layout::default()
+                });
+            }
+            self.link.wake();
+        }
+    }
+
+    pub fn send_layout(&self, mut layout: Layout) {
+        if self.hides_candidates && layout.mode_indicator_id.is_none() {
+            // 清空锚点后，Server 不会让 Renderer 显示候选窗
+            layout.anchor = None;
+        }
         self.link.send_layout(layout);
     }
 
@@ -370,6 +446,7 @@ impl Session {
             self.replace_link();
         }
         self.keyboard.tick(self.now(), hand);
+        self.renew_mode_request();
         self.send();
     }
 
@@ -389,6 +466,11 @@ impl Session {
         self.keyboard.take_back_key()
     }
 
+    /// 记录未送入状态机而直接放行给宿主的按键按下，确保后续按键抬起能配对放行。
+    pub fn passed_down(&mut self, code: Code) {
+        self.keyboard.passed_down(code);
+    }
+
     /// 处理按键抬起事件，返回是否应将该事件放行给宿主。
     pub fn key_up(&mut self, key: Key) -> bool {
         let passes = self.keyboard.key_up(&key.code, key.into(), self.now());
@@ -397,14 +479,41 @@ impl Session {
     }
 
     pub fn modifier_down(&mut self, key: Key, is_repeat: bool) {
+        self.renew_mode_request();
         self.keyboard
             .modifier_down(key.code, key.into(), is_repeat, self.now());
         self.send();
     }
 
+    /// 按用户的操作切换模式，取代宿主先前的要求。
     pub fn set_mode(&mut self, mode: Mode) {
+        self.mode_request = None;
         self.keyboard.event(Action::SetMode(mode), self.now());
         self.send();
+    }
+
+    /// 按宿主的要求切换模式，直到 Server 处理完成。
+    pub fn request_mode(&mut self, mode: Mode) {
+        self.mode_request = Some((mode, None));
+        self.renew_mode_request();
+        self.send();
+    }
+
+    /// 放行按键或切换输入框会取消在途请求，宿主通过 compartment 指定的目标模式仍然有效。
+    /// 若仍需切换，在下一个按键前生成新的 `E` 事件（见 WeaselIpc），不复用已取消的 seq。
+    fn renew_mode_request(&mut self) {
+        let Some((mode, seq)) = self.mode_request else {
+            return;
+        };
+        if seq.is_some_and(|seq| !self.keyboard.is_void(seq)) {
+            return;
+        }
+        self.mode_request = if seq.is_some() && self.mode() == Some(mode) {
+            None
+        } else {
+            let seq = self.keyboard.event(Action::SetMode(mode), self.now());
+            Some((mode, seq))
+        };
     }
 
     pub fn set_focused(&mut self, focused: bool) {
@@ -427,27 +536,70 @@ impl Session {
     // ------------------------------------------------------------ 写入宿主
 
     pub fn needs_edit(&self) -> bool {
-        self.keyboard.needs_edit()
+        self.keyboard.needs_edit() || self.needs_redraw()
+    }
+
+    /// 判断已写入的 preedit 是否因候选窗显隐变化而需要移入或移出文档。
+    fn needs_redraw(&self) -> bool {
+        self.is_inline
+            .is_some_and(|is_inline| is_inline != self.hides_candidates)
     }
 
     pub fn edit(&mut self) -> Option<Edit<String, Preedit>> {
-        let edit = self.keyboard.edit();
+        let edit = self.keyboard.edit().or_else(|| {
+            self.needs_redraw().then(|| Edit {
+                text: String::new(),
+                preedit: self.keyboard.preedit().cloned(),
+            })
+        });
         self.written = self.keyboard.applied();
-        edit
+        let mut edit = edit?;
+        self.is_inline = edit
+            .preedit
+            .as_ref()
+            .and_then(|preedit| preedit.in_renderer.as_ref())
+            .map(|_| self.hides_candidates);
+        if self.hides_candidates {
+            edit.preedit = edit.preedit.map(Preedit::into_inline);
+        }
+        Some(edit)
     }
 
+    /// 正文已提交但新建 composition 失败时调用，保留新 preedit 待重试并重置内联状态。
+    pub fn preedit_refused(&mut self) {
+        self.keyboard.preedit_refused();
+        self.is_inline = None;
+    }
+
+    /// 取出下一个待通过 `SendInput` 补发的按键，并分配跨会话唯一的标记。
     pub fn next_key(&mut self) -> Option<(u16, Key)> {
-        self.keyboard.next_key()
+        // 重新激活会重建状态机，仍在系统队列中的旧按键不能与新按键共用标记
+        static NEXT_TAG: AtomicU16 = AtomicU16::new(1);
+        let (id, key) = self.keyboard.next_key()?;
+        let tag = NEXT_TAG.update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_add(1).unwrap_or(1)
+        });
+        self.pending_replay = Some((tag, id));
+        Some((tag, key))
     }
 
-    pub fn key_returned(&mut self, id: u16) -> bool {
-        self.keyboard.key_returned(id)
+    /// 核对通过 `SendInput` 回流的补发按键标记；仅当与当前在途补发一致时通知状态机并返回 `true`。
+    pub fn key_returned(&mut self, tag: u16) -> bool {
+        self.pending_replay
+            .take_if(|(pending, _)| *pending == tag)
+            .is_some_and(|(_, id)| self.keyboard.key_returned(id))
     }
 
-    /// 离开当前输入上下文并清理待办请求（详见 [`Keyboard::leave`]），返回需要保留在宿主中的未提交文本。
-    pub fn leave(&mut self) -> Option<String> {
+    /// 离开当前输入上下文并清理待办请求，返回收尾时需写入宿主的文本；仅 `ended_by_host` 为 `true` 时保留排队待提交的文本。
+    pub fn leave(&mut self, ended_by_host: bool) -> Option<String> {
         self.requests = Requests::default();
-        let text = self.keyboard.leave();
+        self.pending_replay = None;
+        self.is_inline = None;
+        let text = if ended_by_host {
+            self.keyboard.terminate()
+        } else {
+            self.keyboard.leave()
+        };
         self.send();
         text
     }
@@ -477,6 +629,7 @@ mod tests {
                 preedit: "a😀b".into(),
                 cursor_utf16: cursor,
                 raw_input: String::new(),
+                renderer_preedit: None,
             });
             assert_eq!(preedit.cursor_utf16, expected);
         }

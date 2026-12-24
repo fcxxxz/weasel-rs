@@ -102,8 +102,8 @@ fn dispatch_menu_command(command: u32) -> Result<()> {
 }
 
 pub(super) struct LanguageBar {
-    /// 在整个语言栏项目注册期间保持 TSF 管理器存活。
-    manager: ITfLangBarItemMgr,
+    /// 在语言栏按钮注册期间保持 TSF 管理器存活，注销后置空。
+    manager: Mutex<Option<ITfLangBarItemMgr>>,
     /// COM 按钮对象；管理器持有的接口引用可能使其晚于此包装器释放。
     button: ComObject<ModeButton>,
 }
@@ -128,7 +128,10 @@ impl LanguageBar {
         });
         let item: ITfLangBarItemButton = button.to_interface();
         unsafe { manager.AddItem(&item).ok()? };
-        Ok(Self { manager, button })
+        Ok(Self {
+            manager: Mutex::new(Some(manager)),
+            button,
+        })
     }
 
     /// 发布焦点上下文的展示状态，并仅在状态变化时请求外壳刷新。
@@ -213,21 +216,31 @@ impl LanguageBar {
     fn suspend(&self) -> Result<()> {
         self.update(None, None, true, true, false, false)
     }
-}
 
-impl Drop for LanguageBar {
-    fn drop(&mut self) {
+    /// 从 TSF 注销语言栏按钮并立即释放管理器。
+    ///
+    /// 刷新语言栏等调用方可能仍持有 `Arc` 引用，不能依赖 `Drop` 在停用返回前释放。
+    pub fn detach(&self) {
         // 停用时先撤销可用性和弱引用，再从 TSF 注销并释放事件接收器。
         self.button.available.store(false, Ordering::Release);
         if let Some(mut target) = boundary::try_teardown(&self.button.target) {
             target.take();
         }
         let item: ITfLangBarItemButton = self.button.to_interface();
-        unsafe {
-            let _ = self.manager.RemoveItem(&item);
+        let manager = boundary::try_teardown(&self.manager).and_then(|mut manager| manager.take());
+        if let Some(manager) = manager {
+            unsafe {
+                let _ = manager.RemoveItem(&item);
+            }
         }
         let sink = boundary::try_teardown(&self.button.sink).and_then(|mut sink| sink.take());
         drop(sink);
+    }
+}
+
+impl Drop for LanguageBar {
+    fn drop(&mut self) {
+        self.detach();
     }
 }
 

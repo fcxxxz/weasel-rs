@@ -2,7 +2,13 @@
 //!
 //! 该测试依赖 `scripts/download_librime.ps1` 下载的 librime 动态库，因此默认标记为 `#[ignore]`。
 
-use std::{fs, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use proptest::{prelude::*, test_runner::TestCaseResult};
 use prost::Message;
@@ -49,6 +55,7 @@ fn step() -> impl Strategy<Value = Step> {
             keycode,
             modifiers: 0,
             released: false,
+            is_private: false,
         })
     };
     let shift = |released| {
@@ -57,6 +64,7 @@ fn step() -> impl Strategy<Value = Step> {
             keycode: SHIFT,
             modifiers,
             released,
+            is_private: false,
         })
     };
     let letters = prop::sample::select("nihaoma".chars().collect::<Vec<_>>());
@@ -258,8 +266,11 @@ impl Tip {
     }
 }
 
-/// 在临时目录中仅部署单一方案并关闭用户词典，确保多次测试运行结果完全确定、互不干扰。
-fn deploy() -> (PathBuf, PathBuf) {
+/// librime 的状态由整个进程共享，使用它的测试必须依次执行。
+static LIBRIME: Mutex<()> = Mutex::new(());
+
+/// 在临时目录中仅部署单一方案，并以 `patch` 修改该方案。
+fn deploy(patch: &str) -> (PathBuf, PathBuf) {
     let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let base = std::env::temp_dir().join(format!("weasel-input-test-{}", std::process::id()));
     let (shared, user) = (base.join("rime-data"), base.join("user"));
@@ -278,7 +289,7 @@ fn deploy() -> (PathBuf, PathBuf) {
     }
     for (name, patch) in [
         ("default", "schema_list: [{schema: luna_pinyin}]"),
-        ("luna_pinyin", "translator/enable_user_dict: false"),
+        ("luna_pinyin", patch),
     ] {
         fs::write(
             user.join(format!("{name}.custom.yaml")),
@@ -290,21 +301,25 @@ fn deploy() -> (PathBuf, PathBuf) {
     (base, user)
 }
 
+fn shared(renderer: RendererPublisher) -> Rc<Shared> {
+    Rc::new(Shared {
+        global_ascii: Default::default(),
+        allow_rime_in_secure_fields: false,
+        previews_commit: false,
+        indicator_policy: InputModeIndicatorPolicy::Never,
+        settings: None,
+        renderer,
+        next_indicator: Default::default(),
+    })
+}
+
 fn start(base: PathBuf, user: PathBuf) -> (Worker<Ideal>, Arc<Hub>) {
     let (renderer, _) = RendererPublisher::channel();
     let hub = Arc::new(Hub::new(renderer.clone()));
     let service_hub = hub.clone();
     let worker = Worker::spawn(1, move || {
         let rime = Librime::load(&base, &user)?;
-        let shared = Rc::new(Shared {
-            global_ascii: Default::default(),
-            allow_rime_in_secure_fields: false,
-            previews_commit: false,
-            indicator_policy: InputModeIndicatorPolicy::Never,
-            settings: None,
-            renderer,
-            next_indicator: Default::default(),
-        });
+        let shared = shared(renderer);
         Ok(EngineThread {
             service: Service::new(service_hub, shared.clone()),
             shared,
@@ -332,7 +347,9 @@ async fn check(pipe_name: &str, worker: &Worker<Ideal>, steps: Vec<Step>) -> Tes
 #[test]
 #[ignore = "需要下载 librime"]
 fn reconnecting_does_not_change_results() {
-    let (base, user) = deploy();
+    let _librime = LIBRIME.lock().unwrap_or_else(PoisonError::into_inner);
+    // 关闭用户词典，使结果只取决于输入
+    let (base, user) = deploy("translator/enable_user_dict: false");
     let runtime = tokio::runtime::Runtime::new().expect("可以启动");
     let (worker, hub) = start(base.clone(), user);
     let pipe_name = format!(r"\\.\pipe\weasel-input-test-{}", std::process::id());
@@ -358,4 +375,45 @@ fn reconnecting_does_not_change_results() {
     if let Err(error) = result {
         panic!("{error}");
     }
+}
+
+/// 选择第二个候选上屏后，用户词典会将其排到首位；在隐私输入框中则不应改变顺序。
+#[test]
+#[ignore = "需要下载 librime"]
+fn private_fields_do_not_teach_the_user_dictionary() {
+    let _librime = LIBRIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let (base, user) = deploy("translator/enable_user_dict: true");
+    let (renderer, _) = RendererPublisher::channel();
+    let rime = Librime::load(&base, &user).expect("可以加载 librime");
+    let mut ime = RimeIme::new(
+        rime.new_session().expect("可以新建会话"),
+        shared(renderer),
+        true,
+    );
+    let mut press = |character: char, is_private| {
+        ime.process(Action::Key(Key {
+            keycode: character as i32,
+            modifiers: 0,
+            released: false,
+            is_private,
+        }))
+        .output
+    };
+    // 返回上屏前的首选与上屏的第二候选；`is_private` 依次对应三次按键
+    let mut pick_second = |is_private: [bool; 3]| {
+        press('n', is_private[0]);
+        let candidates = press('i', is_private[1]).candidates.candidates;
+        assert_eq!(press('2', is_private[2]).commit, candidates[1]);
+        (candidates[0].clone(), candidates[1].clone())
+    };
+
+    let original = pick_second([true; 3]);
+    // 始于隐私输入框的 composition 在结束前始终不学习
+    assert_eq!(pick_second([true, false, false]), original);
+    assert_eq!(pick_second([false; 3]), original);
+    assert_eq!(pick_second([true; 3]).0, original.1);
+
+    drop(ime);
+    drop(rime);
+    let _ = fs::remove_dir_all(base);
 }

@@ -14,11 +14,16 @@ use weasel_common::{
     data_frame,
     input::{
         Action, Composition, FromTip, Mode, Output, SessionId, candidate_action,
-        proto::{CandidateAction, ClientFrame, Policy, ServerFrame},
+        proto::{
+            CandidateAction, CandidatePage, ClientFrame, Policy, RendererPreedit, ServerFrame,
+        },
     },
     pipe::{PipeAccess, PipeListener},
 };
-use weasel_ipc_core::server::{Engine, Reaction, Sessions, Work};
+use weasel_ipc_core::{
+    message::ToServer,
+    server::{Engine, Reaction, Sessions, Work},
+};
 
 /// X11 键码 `XK_Return`。
 const RETURN: i32 = 0xff0d;
@@ -28,12 +33,19 @@ const POLL: Duration = Duration::from_millis(5);
 pub struct Server {
     pub pipe_name: String,
     control: Arc<Control>,
+    _stop: tokio::sync::oneshot::Sender<()>,
 }
 
 #[derive(Default)]
 struct Control {
+    /// 累计收到的按键输入数量。
+    keys: AtomicUsize,
+    /// 其中标记为来自隐私输入框的按键数量。
+    private_keys: AtomicUsize,
     /// 模拟服务端挂起：收到客户端消息后暂停处理。
     hangs: AtomicBool,
+    /// 回复下一条模式请求后暂停，使宿主能观察到后续请求尚未完成的状态。
+    pause_after_mode: AtomicBool,
     /// 模拟服务端重启的计数信号：每次递增都会清空全部会话并断开当前管道。
     restarts: AtomicUsize,
     /// 模拟网络闪断的计数信号：每次递增都会断开当前管道，但保留服务端会话状态。
@@ -44,10 +56,14 @@ struct Control {
     floods: AtomicBool,
     /// 最近一次收到有效候选窗锚点位置（`Layout`）的连接编号（从 1 开始）。
     located: AtomicUsize,
+    /// 最近一次 `Layout` 是否带有有效的候选窗锚点位置。
+    has_anchor: AtomicBool,
     /// 累计观察到客户端从失焦变为聚焦的次数。
     focus_gains: AtomicUsize,
     /// 模拟异常状态：置位后在下一次查询时让引擎返回空的 composition。
     forgets: Arc<AtomicBool>,
+    /// 模拟由 Renderer 显示 preedit（`inline_preedit: false`）。
+    draws_preedit: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -62,15 +78,32 @@ impl Server {
             .unwrap();
         let listener = PipeListener::new(pipe_name.clone(), PipeAccess::Input);
         runtime.block_on(listener.bind()).unwrap();
+        // 每个生成用例结束时退出 accept 或挂起的请求，避免累积后台线程。
+        let (stop, stopped) = tokio::sync::oneshot::channel();
         thread::spawn({
             let control = control.clone();
-            move || runtime.block_on(serve(listener, control))
+            move || {
+                runtime.block_on(async {
+                    tokio::select! {
+                        _ = stopped => {}
+                        _ = serve(listener, control) => {}
+                    }
+                })
+            }
         });
-        Self { pipe_name, control }
+        Self {
+            pipe_name,
+            control,
+            _stop: stop,
+        }
     }
 
     pub fn set_hangs(&self, hangs: bool) {
         self.control.hangs.store(hangs, Ordering::Release);
+    }
+
+    pub fn pause_after_mode(&self) {
+        self.control.pause_after_mode.store(true, Ordering::Release);
     }
 
     pub fn set_floods(&self, floods: bool) {
@@ -89,12 +122,28 @@ impl Server {
         self.control.focus_gains.load(Ordering::Acquire)
     }
 
+    pub fn keys(&self) -> usize {
+        self.control.keys.load(Ordering::Acquire)
+    }
+
+    pub fn private_keys(&self) -> usize {
+        self.control.private_keys.load(Ordering::Acquire)
+    }
+
+    pub fn has_anchor(&self) -> bool {
+        self.control.has_anchor.load(Ordering::Acquire)
+    }
+
     pub fn located(&self) -> usize {
         self.control.located.load(Ordering::Acquire)
     }
 
     pub fn forget_composition(&self) {
         self.control.forgets.store(true, Ordering::Release);
+    }
+
+    pub fn set_draws_preedit(&self, draws: bool) {
+        self.control.draws_preedit.store(draws, Ordering::Release);
     }
 
     pub fn restart(&self) {
@@ -161,6 +210,9 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                     message
                 }
                 FromTip::Layout(layout) => {
+                    control
+                        .has_anchor
+                        .store(layout.anchor.is_some(), Ordering::Release);
                     if layout.anchor.is_some() {
                         control.located.store(connection, Ordering::Release);
                     }
@@ -168,6 +220,20 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                 }
                 _ => continue,
             };
+            if let ToServer::Input(input) = &message
+                && matches!(input.action, Action::SetMode(_))
+                && control.pause_after_mode.swap(false, Ordering::AcqRel)
+            {
+                control.hangs.store(true, Ordering::Release);
+            }
+            if let ToServer::Input(input) = &message
+                && let Action::Key(key) = input.action
+            {
+                if key.is_private {
+                    control.private_keys.fetch_add(1, Ordering::AcqRel);
+                }
+                control.keys.fetch_add(1, Ordering::AcqRel);
+            }
             let replies =
                 sessions.receive(connection, Work::Message(message), Duration::ZERO, || {
                     let refusals = &control.refusals;
@@ -179,6 +245,7 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                     (!is_refused).then(|| {
                         let engine = Uppercase {
                             forgets: control.forgets.clone(),
+                            draws_preedit: control.draws_preedit.clone(),
                             ..Uppercase::default()
                         };
                         (SessionId::random().unwrap(), engine)
@@ -199,6 +266,7 @@ struct Uppercase {
     composing: String,
     is_ascii: bool,
     forgets: Arc<AtomicBool>,
+    draws_preedit: Arc<AtomicBool>,
 }
 
 impl Engine for Uppercase {
@@ -223,10 +291,22 @@ impl Engine for Uppercase {
         if self.forgets.swap(false, Ordering::AcqRel) {
             return None;
         }
-        (!self.composing.is_empty()).then(|| Composition {
-            preedit: self.composing.clone(),
-            cursor_utf16: self.composing.len() as u32,
-            raw_input: self.composing.clone(),
+        (!self.composing.is_empty()).then(|| {
+            let cursor = self.composing.len() as u32;
+            let draws_preedit = self.draws_preedit.load(Ordering::Acquire);
+            Composition {
+                preedit: if draws_preedit {
+                    String::new()
+                } else {
+                    self.composing.clone()
+                },
+                cursor_utf16: if draws_preedit { 0 } else { cursor },
+                raw_input: self.composing.clone(),
+                renderer_preedit: draws_preedit.then(|| RendererPreedit {
+                    text: self.composing.clone(),
+                    cursor_utf16: cursor,
+                }),
+            }
         })
     }
 
@@ -257,11 +337,20 @@ impl Engine for Uppercase {
             _ => true,
         };
         let composition = self.composition();
+        let candidates = CandidatePage {
+            candidates: composition
+                .iter()
+                .filter(|composition| !composition.raw_input.contains('x'))
+                .map(|composition| composition.raw_input.to_uppercase())
+                .collect(),
+            selected: 0,
+        };
         Reaction {
             output: Output {
                 handled,
                 commit,
                 composition,
+                candidates,
                 open_emoji_panel: false,
                 mode_indicator: None,
             },

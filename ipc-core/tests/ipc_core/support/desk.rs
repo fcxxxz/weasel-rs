@@ -52,6 +52,7 @@ pub struct Key {
     id: KeyId,
     kind: KeyKind,
     fate: Fate,
+    repeat: bool,
 }
 
 impl keyboard::Key for Key {
@@ -63,6 +64,9 @@ impl keyboard::Key for Key {
     }
     fn kind(&self) -> KeyKind {
         self.kind
+    }
+    fn is_repeat(&self) -> bool {
+        self.repeat
     }
     fn text(&self) -> String {
         glyph(RAW, self.id)
@@ -384,7 +388,8 @@ impl Desk {
         }
     }
 
-    pub fn run(mut self, steps: &[Step]) -> TestCaseResult {
+    /// 返回恢复检查前，当前输入框实际收到的按键编号。
+    pub fn run(mut self, steps: &[Step]) -> Result<Vec<KeyId>, TestCaseError> {
         for &step in steps {
             self.step(step)?;
         }
@@ -484,6 +489,7 @@ impl Desk {
                     id,
                     kind: KeyKind::Letter,
                     fate: Fate::Compose,
+                    repeat: false,
                 });
                 self.received.insert(id, self.documents.len());
                 self.composing.borrow_mut().push(id);
@@ -592,7 +598,12 @@ impl Desk {
         match step {
             Step::Type { kind, fate } => {
                 let id = self.keys.len() as KeyId;
-                let key = Key { id, kind, fate };
+                let key = Key {
+                    id,
+                    kind,
+                    fate,
+                    repeat: false,
+                };
                 self.keys.push(key);
                 self.system.push_back(Queued::Typed(key));
             }
@@ -691,7 +702,7 @@ impl Desk {
     }
 
     /// 故障停止后，验证所有按键都落到正确位置，并且切换新输入框后能恢复正常输入。
-    fn settle(mut self) -> TestCaseResult {
+    fn settle(mut self) -> Result<Vec<KeyId>, TestCaseError> {
         self.step(Step::Focus(false))?;
         self.work_undisturbed()?;
         let excuses = Excuses {
@@ -709,6 +720,7 @@ impl Desk {
         prop_assert_eq!(self.keyboard.deadline(), None, "KeysResolve");
         prop_assert_eq!(self.shown.as_ref(), self.keyboard.preedit(), "NothingLost");
         self.check_places(&excuses)?;
+        let delivered = all_ids(self.document());
 
         // 切换到新的输入框，验证字母键能重新正常进入组合状态
         self.step(Step::Blur { writable: true })?;
@@ -727,7 +739,7 @@ impl Desk {
             handled: 1,
         })?;
         prop_assert!(self.keyboard.preedit().is_some(), "UsableTakesLetter");
-        Ok(())
+        Ok(delivered)
     }
 
     fn work_undisturbed(&mut self) -> TestCaseResult {
@@ -1062,8 +1074,9 @@ impl Desk {
         Ok(())
     }
 
-    /// 离开输入框时，如果前序被拒的控制键尚未送达，后续的 `preedit` 原始输入不能越过它提前保留。
+    /// 离开输入框时不得补交转换结果，后续 `preedit` 也不能越过尚未送达的控制键。
     fn check_left(&self, text: &str) -> TestCaseResult {
+        prop_assert!(ids(CONVERTED, text).is_empty(), "NoExpiredEdit");
         if self.now >= OUTPUT_TIMEOUT || self.lost_sent_keys {
             return Ok(());
         }
@@ -1129,6 +1142,100 @@ impl Desk {
         }
         Ok(())
     }
+}
+
+proptest! {
+    #![proptest_config(super::config())]
+
+    #[test]
+    fn repeat_preserves_composition(
+        preedit in any::<bool>(),
+        free in 0..=4usize,
+        repeats in 1..=WINDOW,
+        next in prop::sample::select(vec![KeyKind::Letter, KeyKind::Pick, KeyKind::Control]),
+    ) {
+        let mut desk = Desk::new();
+        desk.step(Step::Connect)?;
+        let fate = if preedit { Fate::Compose } else { Fate::Commit };
+        desk.step(Step::Type { kind: KeyKind::Letter, fate })?;
+        desk.deliver(true, 2)?;
+        desk.step(Step::Grant)?;
+        let repeat = Key { repeat: true, ..desk.keys[0] };
+        for _ in usize::from(!preedit)..WINDOW - free {
+            desk.step(Step::SetMode { english: false })?;
+        }
+        let press = |desk: &mut Desk, key| -> TestCaseResult {
+            let mut hand = Some(key);
+            desk.tick(&mut hand);
+            if let Some(key) = hand {
+                let verdict = desk.keyboard.key_down(key, desk.now);
+                prop_assert_eq!(verdict, Verdict::Eat, "RepeatPreservesComposition");
+            }
+            desk.send_messages();
+            Ok(())
+        };
+        if !preedit {
+            // 队列中仅有事件且无 preedit 时，首个自动重复字母仍应入队
+            let before = desk.sent.len();
+            press(&mut desk, repeat)?;
+            prop_assert_eq!(desk.sent.len(), before + 1, "UsableTakesLetter");
+        }
+        let before = desk.sent.len();
+        desk.now = GIVE_UP / 2;
+        let accepted = before + free.saturating_sub(3);
+        for _ in 0..repeats {
+            press(&mut desk, repeat)?;
+            prop_assert_eq!(desk.sent.len(), accepted, "RepeatPreservesComposition");
+        }
+        prop_assert_eq!(desk.keyboard.preedit().is_some(), preedit, "RepeatPreservesComposition");
+        prop_assert_eq!(desk.keyboard.deadline(), Some(GIVE_UP), "KeyBounded");
+        if free >= 3 {
+            // 预留的 3 个空位恰好容纳本键释放和下一个按键的按下、释放
+            prop_assert!(!desk.keyboard.key_up(&repeat.id, Action::Release, desk.now), "NoStrayUp");
+            let key = Key { id: 1, kind: next, repeat: next != KeyKind::Letter, ..repeat };
+            press(&mut desk, key)?;
+            prop_assert!(!desk.keyboard.key_up(&key.id, Action::Release, desk.now), "NoStrayUp");
+            desk.send_messages();
+            prop_assert_eq!(desk.sent.len(), before + free, "RepeatPreservesComposition");
+        } else {
+            desk.now = GIVE_UP;
+            press(&mut desk, repeat)?;
+            prop_assert!(!desk.keyboard.has_pending(), "KeyBounded");
+        }
+    }
+}
+
+/// 放弃等待后失焦且不可编辑时，仅保留宿主已显示且未被选词覆盖的 `preedit` 原始输入。
+#[test]
+fn blur_after_give_up_keeps_only_shown_unpicked_text() -> TestCaseResult {
+    let press = |kind| Step::Type {
+        kind,
+        fate: Fate::Compose,
+    };
+    let deliver = |handled| Step::Deliver {
+        writable: false,
+        handled,
+    };
+    for (kind, expected) in [
+        (KeyKind::Letter, glyph(RAW, 0)),
+        (KeyKind::Pick, String::new()),
+    ] {
+        let mut desk = Desk::new();
+        for step in [
+            Step::Connect,
+            press(KeyKind::Letter),
+            deliver(2),
+            Step::Grant,
+            press(kind),
+            deliver(0),
+            Step::Elapse(GIVE_UP),
+            Step::Blur { writable: false },
+        ] {
+            desk.step(step)?;
+        }
+        prop_assert_eq!(&desk.documents[0], &expected, "NothingLost / NoRawFallback");
+    }
+    Ok(())
 }
 
 fn glyph(section: u32, id: KeyId) -> String {

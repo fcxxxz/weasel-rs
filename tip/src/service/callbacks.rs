@@ -14,11 +14,13 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         })
     }
 
-    /// 停用 TIP；内部清理可因重入延后到 compartment 更新窗口重试。
+    /// 停用 TIP：返回前必须先释放线程管理器，其余清理若遇重入则延后到更新窗口重试。
     fn Deactivate(&self) -> Result<()> {
         boundary::guard(None, || {
             // 停用前尽力将当前未提交的 preedit 文本保留在输入框中，即使失败也不阻塞停用流程
-            let _ = self.focus_context(None, &self.to_interface());
+            let owner = self.to_interface();
+            let _ = self.focus_context(None, &owner);
+            let _ = self.finish_leftovers(&owner);
             self.deactivate_internal();
             Ok(())
         })
@@ -107,6 +109,8 @@ impl ITfTextEditSink_Impl for TextService_Impl {
         peditrecord: Ref<'_, ITfEditRecord>,
     ) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
+            #[cfg(test)]
+            let _scope = tests::trace::ReadScope::enter(true);
             self.on_host_edit(pic, ecreadonly, peditrecord)
         })
     }
@@ -121,6 +125,8 @@ impl ITfTextLayoutSink_Impl for TextService_Impl {
         _pview: Ref<'_, ITfContextView>,
     ) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
+            #[cfg(test)]
+            let _scope = tests::trace::ReadScope::enter(false);
             let Some(context) = pic.to_owned() else {
                 return Ok(());
             };
@@ -260,6 +266,7 @@ impl ITfCompositionSink_Impl for TextService_Impl {
         pcomposition: Ref<'_, ITfComposition>,
     ) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
+            let _write = edit_session::WriteScope::enter(self);
             let Some(terminated) = pcomposition.to_owned() else {
                 return Ok(());
             };
@@ -300,8 +307,8 @@ impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
 }
 
 impl ITfCompartmentEventSink_Impl for TextService_Impl {
-    /// compartment 变更通知目前不需额外处理，仍由边界守卫隔离故障。
+    /// 宿主修改标准输入模式 compartment 时，同步切换 Rime 的输入模式。
     fn OnChange(&self, _rguid: *const GUID) -> Result<()> {
-        boundary::guard(Some(&self.faulted), || Ok(()))
+        boundary::guard(Some(&self.faulted), || self.follow_host_mode())
     }
 }

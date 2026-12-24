@@ -60,6 +60,8 @@ pub struct Output {
     pub commit: String,
     /// 当前的 composition 状态；为 `None` 表示当前没有活跃的 composition。
     pub composition: Option<Composition>,
+    /// 当前页候选列表，无候选时为空。
+    pub candidates: proto::CandidatePage,
     pub open_emoji_panel: bool,
     pub mode_indicator: Option<u64>,
 }
@@ -69,6 +71,8 @@ pub struct Composition {
     pub preedit: String,
     pub cursor_utf16: u32,
     pub raw_input: String,
+    /// preedit 由 Renderer 显示时的实际内容，此时 `preedit` 为空。
+    pub renderer_preedit: Option<proto::RendererPreedit>,
 }
 
 impl Mode {
@@ -142,6 +146,18 @@ impl fmt::Debug for proto::Update {
             .field("cancel_seq", &self.cancel_seq)
             .field("handled", &self.handled)
             .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for proto::CandidatePage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CandidatePage").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for proto::RendererPreedit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RendererPreedit").finish_non_exhaustive()
     }
 }
 

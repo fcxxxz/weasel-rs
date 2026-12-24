@@ -3,7 +3,7 @@ use prost::Message;
 use weasel_ipc_core::message::{Attach, Input, Outcome, Position, ProbeId, Progress, Seq, Update};
 
 use super::{
-    proto::{ClientFrame, Key, Policy, ServerFrame},
+    proto::{CandidatePage, ClientFrame, Key, Policy, RendererPreedit, ServerFrame},
     *,
 };
 
@@ -37,14 +37,14 @@ fn candidate_action() -> impl Strategy<Value = proto::CandidateAction> {
 }
 
 fn action() -> impl Strategy<Value = Action> {
-    let key =
-        (any::<i32>(), any::<i32>(), any::<bool>()).prop_map(|(keycode, modifiers, released)| {
-            Key {
-                keycode,
-                modifiers,
-                released,
-            }
-        });
+    let key = (any::<i32>(), any::<i32>(), any::<bool>(), any::<bool>()).prop_map(
+        |(keycode, modifiers, released, is_private)| Key {
+            keycode,
+            modifiers,
+            released,
+            is_private,
+        },
+    );
     prop_oneof![
         key.prop_map(Action::Key),
         candidate_action().prop_map(Action::Candidate),
@@ -84,11 +84,22 @@ fn text() -> impl Strategy<Value = String> {
 }
 
 fn composition() -> impl Strategy<Value = Composition> {
-    (text(), any::<u32>(), text()).prop_map(|(preedit, cursor_utf16, raw_input)| Composition {
-        preedit,
-        cursor_utf16,
-        raw_input,
-    })
+    let renderer_preedit = (text(), any::<u32>())
+        .prop_map(|(text, cursor_utf16)| RendererPreedit { text, cursor_utf16 });
+    let fields = (
+        text(),
+        any::<u32>(),
+        text(),
+        prop::option::of(renderer_preedit),
+    );
+    fields.prop_map(
+        |(preedit, cursor_utf16, raw_input, renderer_preedit)| Composition {
+            preedit,
+            cursor_utf16,
+            raw_input,
+            renderer_preedit,
+        },
+    )
 }
 
 fn snapshot() -> impl Strategy<Value = Snapshot> {
@@ -107,16 +118,26 @@ fn snapshot() -> impl Strategy<Value = Snapshot> {
     )
 }
 
+fn candidate_page() -> impl Strategy<Value = CandidatePage> {
+    let candidates = prop::collection::vec(text(), 1..4);
+    let page = (candidates, any::<u32>()).prop_map(|(candidates, selected)| CandidatePage {
+        candidates,
+        selected,
+    });
+    prop::option::of(page).prop_map(Option::unwrap_or_default)
+}
+
 fn outcome() -> impl Strategy<Value = Outcome<Output>> {
     (
         any::<bool>(),
         text(),
         prop::option::of((composition(), seq())),
+        candidate_page(),
         any::<bool>(),
         prop::option::of(any::<u64>()),
     )
         .prop_map(
-            |(handled, commit, composition, open_emoji_panel, mode_indicator)| {
+            |(handled, commit, composition, page, open_emoji_panel, mode_indicator)| {
                 // 不存在 composition 时，候选列表 `seq` 保持默认值
                 let (composition, candidates) = composition.unzip();
                 Outcome {
@@ -124,6 +145,7 @@ fn outcome() -> impl Strategy<Value = Outcome<Output>> {
                         handled,
                         commit,
                         composition,
+                        candidates: page,
                         open_emoji_panel,
                         mode_indicator,
                     },
@@ -216,9 +238,14 @@ proptest! {
         let typed = "啊";
         let mut output = outcome.output;
         output.commit = typed.into();
+        output.candidates.candidates = vec![typed.into()];
         if let Some(composition) = &mut output.composition {
             composition.preedit = typed.into();
             composition.raw_input = typed.into();
+            composition.renderer_preedit = Some(RendererPreedit {
+                text: typed.into(),
+                cursor_utf16: 0,
+            });
         }
         let update = Update {
             seq: Seq(1),
@@ -238,6 +265,7 @@ fn debug_output_never_contains_the_key() {
         keycode: 0x61,
         modifiers: 0,
         released: false,
+        is_private: false,
     };
     assert_eq!(format!("{key:?}"), "Key { released: false, .. }");
 }

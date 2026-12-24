@@ -4,7 +4,7 @@
 //! 以及如何将结果写入宿主，由上层 [`crate::keyboard::Keyboard`] 决定。
 
 use alloc::{collections::VecDeque, vec::Vec};
-use core::{mem, time::Duration};
+use core::{borrow::Borrow, mem, time::Duration};
 
 use crate::{
     message::{
@@ -39,13 +39,14 @@ struct Probe {
 
 /// 已发出且正在等待 Server 返回结果的输入。
 #[derive(Clone, Debug)]
-struct Pending<Action> {
+struct Pending<Entry> {
     seq: Seq,
-    action: Action,
+    entry: Entry,
 }
 
+/// `Entry` 可携带本地元数据，首次发送与重连补发都只取其中的 `Action`。
 #[derive(Clone, Debug)]
-pub struct Client<SessionId, Action, Mode> {
+pub struct Client<SessionId, Action, Mode, Entry = Action> {
     phase: Phase,
     session: Option<SessionId>,
     /// 待发消息队列。上限为所有未确认输入加上 `Attach`、一条 `Sync`，以及可能存在的一条 `Probe` 及其前置 `Sync`。
@@ -53,7 +54,7 @@ pub struct Client<SessionId, Action, Mode> {
 
     /// 最近一次分配的输入序号。
     last: Seq,
-    pending: VecDeque<Pending<Action>>,
+    pending: VecDeque<Pending<Entry>>,
     /// 已在当前连接上发出、已被本地取消但 Server 尚未确认的输入序号。
     void: VecDeque<Seq>,
 
@@ -75,6 +76,19 @@ pub struct Client<SessionId, Action, Mode> {
 
 impl<SessionId, Action, Mode> Default for Client<SessionId, Action, Mode> {
     fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl<SessionId, Action, Mode> Client<SessionId, Action, Mode> {
+    /// 创建客户端状态机。默认直接保存动作，使调用方能从入队参数推断动作类型。
+    pub fn new(mode: Option<Mode>) -> Self {
+        Self::with_entries(mode)
+    }
+}
+
+impl<SessionId, Action, Mode, Entry> Client<SessionId, Action, Mode, Entry> {
+    pub(crate) fn with_entries(mode: Option<Mode>) -> Self {
         Self {
             phase: Phase::default(),
             session: None,
@@ -85,7 +99,7 @@ impl<SessionId, Action, Mode> Default for Client<SessionId, Action, Mode> {
             cancel: Seq::default(),
             confirmed: Seq::default(),
             applied: Seq::default(),
-            mode: None,
+            mode,
             steps: 0,
             probes: false,
             probe: None,
@@ -94,25 +108,22 @@ impl<SessionId, Action, Mode> Default for Client<SessionId, Action, Mode> {
     }
 }
 
-impl<SessionId, Action, Mode> Client<SessionId, Action, Mode>
+impl<SessionId, Action, Mode, Entry> Client<SessionId, Action, Mode, Entry>
 where
     SessionId: Clone + Eq,
     Action: Clone,
     Mode: Clone,
+    Entry: Borrow<Action>,
 {
-    /// 创建客户端状态机。`mode` 为之前获知的输入法模式，将在新建会话时传给 Server。
-    pub fn new(mode: Option<Mode>) -> Self {
-        Self {
-            mode,
-            ..Self::default()
-        }
-    }
-
     // ------------------------------------------------------------ 状态
 
     /// 判断未确认输入数是否已达 [`WINDOW`] 上限；返回 `true` 时不能再调用 [`Self::queue`] 或 [`Self::pass`]。
     pub fn is_full(&self) -> bool {
-        self.pending.len() + self.void.len() >= WINDOW
+        self.remaining_slots() == 0
+    }
+
+    pub(crate) fn remaining_slots(&self) -> usize {
+        WINDOW.saturating_sub(self.pending.len() + self.void.len())
     }
 
     /// 判断 Server 确认的取消水位是否仍落后于本地最新的取消水位。
@@ -160,6 +171,14 @@ where
         !self.pending.is_empty()
     }
 
+    pub(crate) fn pending(&self) -> impl Iterator<Item = &Entry> {
+        self.pending.iter().map(|p| &p.entry)
+    }
+
+    pub(crate) fn last_seq(&self) -> Seq {
+        self.last
+    }
+
     /// 判断当前队首正在等待结果的输入是否恰好为 `seq`。
     pub fn awaits(&self, seq: Seq) -> bool {
         self.pending.front().is_some_and(|oldest| oldest.seq == seq)
@@ -193,10 +212,10 @@ where
     // ------------------------------------------------------------ 输入
 
     /// 分配新 `seq` 并入队一条等待结果的输入。
-    pub fn queue(&mut self, action: Action) -> Seq {
+    pub fn queue(&mut self, entry: Entry) -> Seq {
         let pending = Pending {
             seq: self.next_seq(),
-            action,
+            entry,
         };
         self.send(ToServer::Input(self.input(&pending)));
         let seq = pending.seq;
@@ -222,8 +241,8 @@ where
         seq
     }
 
-    /// 将截至当前的所有输入标记为已取消，推进取消水位并触发 `Sync`，按顺序返回原待处理队列中的动作。
-    pub fn cancel(&mut self) -> Vec<Action> {
+    /// 取消全部待处理输入，推进取消水位并触发 `Sync`，按顺序交还原记录。
+    pub fn cancel(&mut self) -> Vec<Entry> {
         let events = self.void_pending();
         self.cancel = self.last;
         self.outdate_probe();
@@ -324,13 +343,13 @@ where
     ///
     /// 若恢复了原有会话，则补发 Server 尚未见过的待处理输入并返回 `None`；
     /// 若 Server 分配了新会话，则取消所有旧待处理输入且不补发（避免旧输入混入新会话），
-    /// 并按顺序返回这些尚未得到结果的动作。
+    /// 并按顺序交还这些尚未得到结果的记录。
     pub fn attached(
         &mut self,
         session: SessionId,
         position: Position<Mode>,
         probes: bool,
-    ) -> Option<Vec<Action>> {
+    ) -> Option<Vec<Entry>> {
         self.steps += u64::from(self.phase == Phase::Attaching);
         let replaced = self.is_replaced_by(&session);
         self.session = Some(session);
@@ -369,17 +388,25 @@ where
 
     /// 处理 Server 返回的 `Update`。若该输入有效且与队首匹配则返回其结果，已取消或过期则返回 `None`。
     pub fn updated<Output>(&mut self, update: Update<Output, Mode>) -> Option<Outcome<Output>> {
+        self.updated_with_entry(update).map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn updated_with_entry<Output>(
+        &mut self,
+        update: Update<Output, Mode>,
+    ) -> Option<(Outcome<Output>, Entry)> {
         self.mode = Some(update.mode);
         self.confirm(update.cancel);
         self.settle_void(update.seq);
 
         // 仅当 TIP 本地已取消该输入时才忽略结果；Server 不能擅自取消仍在等待中的输入
         let outcome = update.result?;
-        self.pending
+        let pending = self
+            .pending
             .pop_front_if(|oldest| oldest.seq == update.seq)?;
         self.applied = update.seq;
         self.steps += 1;
-        Some(outcome)
+        Some((outcome, pending.entry))
     }
 
     // ------------------------------------------------------------ 内部
@@ -390,12 +417,12 @@ where
         self.last
     }
 
-    fn void_pending(&mut self) -> Vec<Action> {
+    fn void_pending(&mut self) -> Vec<Entry> {
         let pending = mem::take(&mut self.pending);
         if self.phase == Phase::Up {
             self.void.extend(pending.iter().map(|pending| pending.seq));
         }
-        pending.into_iter().map(|pending| pending.action).collect()
+        pending.into_iter().map(|pending| pending.entry).collect()
     }
 
     fn confirm(&mut self, cancel: Seq) {
@@ -412,11 +439,11 @@ where
         self.steps += u64::from(self.void.len() < before);
     }
 
-    fn input(&self, pending: &Pending<Action>) -> Input<Action> {
+    fn input(&self, pending: &Pending<Entry>) -> Input<Action> {
         Input {
             seq: pending.seq,
             progress: self.progress(),
-            action: pending.action.clone(),
+            action: pending.entry.borrow().clone(),
         }
     }
 

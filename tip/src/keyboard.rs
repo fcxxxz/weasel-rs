@@ -18,7 +18,7 @@ const TAG_MASK: usize = !0xffff;
 const UNNUMBERED: u16 = 0;
 
 const EXTENDED: i64 = 1 << 24;
-const REPEATED: i64 = 1 << 30;
+pub(crate) const REPEATED: i64 = 1 << 30;
 const SCAN_CODE_SHIFT: u32 = 16;
 
 const SHIFT_MASK: i32 = 1;
@@ -45,6 +45,7 @@ pub(crate) struct Key {
     pub code: Code,
     virtual_key: u32,
     kind: KeyKind,
+    repeated: bool,
     character: Option<char>,
     event: proto::Key,
 }
@@ -59,6 +60,10 @@ impl keyboard::Key for Key {
 
     fn kind(&self) -> KeyKind {
         self.kind
+    }
+
+    fn is_repeat(&self) -> bool {
+        self.repeated
     }
 
     fn text(&self) -> String {
@@ -99,10 +104,8 @@ impl Key {
             Some(keysym) => keypad_character(keysym),
             None => translate(virtual_key, lparam, state),
         };
-        let in_combo =
-            modifiers & (CONTROL_MASK | ALT_MASK) != 0 || is_down(VK_LWIN) || is_down(VK_RWIN);
         let kind = match character {
-            _ if in_combo => KeyKind::Combo,
+            _ if in_combo(&state) => KeyKind::Combo,
             Some(character) if character.is_ascii_alphabetic() => KeyKind::Letter,
             Some(character) if !character.is_control() => KeyKind::Pick,
             _ => KeyKind::Control,
@@ -118,6 +121,7 @@ impl Key {
             },
             virtual_key,
             kind,
+            repeated: !released && lparam & REPEATED != 0,
             character,
             event: proto::Key {
                 keycode: special
@@ -125,19 +129,21 @@ impl Key {
                     .unwrap_or(VOID_SYMBOL),
                 modifiers,
                 released,
+                is_private: false,
             },
         }
+    }
+
+    /// 标记该按键是否来自要求不记录输入内容的输入框。
+    pub fn with_privacy(mut self, is_private: bool) -> Self {
+        self.event.is_private = is_private;
+        self
     }
 
     /// 判断该按键是否为单独按下的修饰键（Shift、Ctrl、Alt、CapsLock、Win 等）。
     pub fn is_modifier(&self) -> bool {
         matches!(self.event.keycode, 0xffe1..=0xffee)
     }
-}
-
-/// 判断本次按键事件是否由长按触发的自动重复产生。
-pub(crate) fn is_repeat(lparam: i64) -> bool {
-    lparam & REPEATED != 0
 }
 
 // ---------------------------------------------------------------- 按键注入
@@ -166,6 +172,17 @@ pub(crate) fn injected() -> Option<Injected> {
 /// 由于单独抬起 Alt 或 Win 键本身会触发菜单栏或开始菜单，不能在补发期间临时释放它们。
 pub(crate) fn would_become_combo() -> bool {
     [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(system::is_held)
+}
+
+fn in_combo(state: &[u8; 256]) -> bool {
+    [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(|key| state[key as usize] & 0x80 != 0)
+}
+
+/// 检查补发按键送达时，当前消息对应的线程键盘状态是否按下了 Ctrl/Alt/Win（区别于注入前按物理按键状态的预检）。
+pub(crate) fn replay_is_combo() -> bool {
+    in_combo(&system::keyboard_state())
 }
 
 /// 通过 `SendInput` 补发一个控制键，并在发送前后将 Shift 与 Ctrl 的状态临时恢复为用户最初按下该键时的状态。
@@ -271,7 +288,11 @@ pub(crate) mod system {
     }
 
     pub fn keyboard_state() -> [u8; 256] {
-        [0; 256]
+        let mut state = [0; 256];
+        if let Some(key) = HELD.get() {
+            state[key as usize] = 0x80;
+        }
+        state
     }
 
     pub fn is_held(virtual_key: i32) -> bool {

@@ -262,6 +262,8 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
     /// 暂时无法取得文本几何时静默放弃本次更新，不影响键入。
     fn DoEditSession(&self, ec: TfEditCookie) -> Result<()> {
         boundary::guard(None, || {
+            #[cfg(test)]
+            let _scope = super::tests::trace::ReadScope::enter(false);
             let Some(purpose) = self
                 .state
                 .layout
@@ -352,6 +354,10 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                     .layout
                     .try_lock()
                     .map_err(|_| Error::from_hresult(boundary::E_FAIL))?;
+                // GetTextExt 等调用可能重入 OnLayoutChange，即使仍在同一视图也要丢弃旧坐标。
+                if layout.serial != self.ticket {
+                    return Ok(());
+                }
                 if point_document && rect.bottom > rect.top {
                     layout.has_point_anchor = true;
                 } else if is_point && document_valid {
@@ -366,6 +372,10 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             }
             // 空 composition 的宽度可以为 0，但仍需具有有效的插入符高度
             let is_valid = rect.right >= rect.left && rect.bottom > rect.top;
+            #[cfg(test)]
+            if is_valid && super::tests::trace::FIRST_TOP.get().is_none() {
+                super::tests::trace::FIRST_TOP.set(Some(rect.top));
+            }
             self.session()?.send_layout(Layout {
                 applied_seq: applied.0,
                 anchor: is_valid.then(|| wire_rect(rect)),
@@ -476,32 +486,61 @@ fn physical_text_rect(view: &ITfContextView, rect: RECT) -> RECT {
         if root.0.is_null() {
             return rect;
         }
-        let mut start = POINT {
-            x: rect.left,
-            y: rect.top,
-        };
-        let mut end = POINT {
-            x: rect.right,
-            y: rect.bottom,
-        };
-        // Commit both corners together. Geometry conversion failure should not
-        // interrupt typing or produce a rectangle mixing coordinate spaces.
-        if !LogicalToPhysicalPointForPerMonitorDPI(Some(root), &mut start).as_bool()
-            || !LogicalToPhysicalPointForPerMonitorDPI(Some(root), &mut end).as_bool()
-        {
-            return rect;
-        }
-        RECT {
-            left: start.x,
-            top: start.y,
-            right: end.x,
-            bottom: end.y,
-        }
+        convert_rect(rect, |point| {
+            LogicalToPhysicalPointForPerMonitorDPI(Some(root), point).as_bool()
+        })
+    }
+}
+
+/// 同时转换矩形的左上与右下角点，避免产出混合坐标系的矩形。
+///
+/// 与 `TsfLayout!BothCorners` 在失败时丢弃锚点不同，此处转换失败时回退为原始 `GetTextExt` 屏幕坐标。
+fn convert_rect(rect: RECT, mut convert: impl FnMut(&mut POINT) -> bool) -> RECT {
+    let mut start = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    let mut end = POINT {
+        x: rect.right,
+        y: rect.bottom,
+    };
+    if !convert(&mut start) || !convert(&mut end) {
+        return rect;
+    }
+    RECT {
+        left: start.x,
+        top: start.y,
+        right: end.x,
+        bottom: end.y,
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn both_corners(
+            x in any::<i16>(), y in any::<i16>(), width in any::<u8>(), height in 1..=u8::MAX,
+            success in any::<[bool; 2]>(),
+        ) {
+            let (left, top) = (i32::from(x), i32::from(y));
+            let right = left + i32::from(width);
+            let bottom = top + i32::from(height);
+            let rect = RECT { left, top, right, bottom };
+            let mut results = success.into_iter();
+            let actual = convert_rect(rect, |p| {
+                // 即使失败，API 也可能改写传入的点。
+                p.x = p.x * 3 / 2;
+                p.y = p.y * 3 / 2;
+                results.next() == Some(true)
+            });
+            let expected = [left, top, right, bottom].map(|v| if success == [true, true] { v * 3 / 2 } else { v });
+            prop_assert_eq!([actual.left, actual.top, actual.right, actual.bottom], expected);
+        }
+    }
+
     #[test]
     fn coalesces_and_old_drop_cannot_cancel_next_probe() {
         let mut schedule = LayoutSchedule::default();

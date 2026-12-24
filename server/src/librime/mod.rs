@@ -323,6 +323,22 @@ impl RimeSession {
         self.context_action(weasel_common::message::ContextAction::Cancel);
     }
 
+    /// 设置 librime 的 `private_mode` 选项并返回原值；开启后上屏内容不会写入用户词典。
+    pub fn set_private_mode(&mut self, is_private: bool) -> bool {
+        const PRIVATE_MODE: &std::ffi::CStr = c"private_mode";
+        unsafe {
+            let previous = (*self.api.api)
+                .get_option
+                .is_some_and(|get| get(self.id, PRIVATE_MODE.as_ptr()) != 0);
+            if previous != is_private
+                && let Some(set) = (*self.api.api).set_option
+            {
+                set(self.id, PRIVATE_MODE.as_ptr(), is_private as i32);
+            }
+            previous
+        }
+    }
+
     pub fn is_ascii_mode(&self) -> bool {
         unsafe {
             (*self.api.api)

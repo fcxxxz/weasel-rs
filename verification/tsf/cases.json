@@ -1,0 +1,10 @@
+{
+  "edits": ["a", "a ", "ab c", "a b ", "a b c"],
+  "updates": [["a", "b"], ["a", " b"]],
+  "traces": {
+    "normal":  [["a", "none"], ["a b", "none"]],
+    "retry":   [["a", "composition"], ["a", "none"], ["a b", "none"]],
+    "refuse":  [["a", "request"], ["a", "none"], ["a b", "none"]],
+    "restart": [["a", "none"], ["a b", "restart"], ["a b", "none"]]
+  }
+}

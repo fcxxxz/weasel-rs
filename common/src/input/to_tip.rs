@@ -99,6 +99,7 @@ fn wire_update(update: Update<Output, Mode>, policy: Policy) -> proto::Update {
             .map(|composition| wire_composition(composition, candidates)),
         open_emoji_panel: output.open_emoji_panel,
         mode_indicator_id: output.mode_indicator,
+        candidate_page: (!output.candidates.candidates.is_empty()).then_some(output.candidates),
         ..common
     }
 }
@@ -108,6 +109,7 @@ fn wire_composition(composition: Composition, candidates: Seq) -> proto::Composi
         preedit: composition.preedit,
         cursor_utf16: composition.cursor_utf16,
         raw_input: composition.raw_input,
+        renderer_preedit: composition.renderer_preedit,
         candidates_seq: candidates.0,
     }
 }
@@ -175,6 +177,7 @@ fn read_update(update: proto::Update) -> Update<Output, Mode> {
         handled: update.handled,
         commit: update.commit,
         composition,
+        candidates: update.candidate_page.unwrap_or_default(),
         open_emoji_panel: update.open_emoji_panel,
         mode_indicator: update.mode_indicator_id,
     };
@@ -208,6 +211,7 @@ fn read_composition(composition: Option<proto::Composition>) -> (Option<Composit
         preedit: wire.preedit,
         cursor_utf16: wire.cursor_utf16,
         raw_input: wire.raw_input,
+        renderer_preedit: wire.renderer_preedit,
     });
     (composition, candidates.unwrap_or_default())
 }

@@ -16,7 +16,7 @@ TEMPORAL = {
     "Refines", "EngineOnce", "ModeSurvives",
     "KeysResolve", "OutputDrains", "HostReleased", "Recovers", "TimeAdvances",
     "AbandonedSettles", "TipForward", "AlwaysServes",
-    "PickInHand", "DropsJustified", "UsableTakesLetter", "HostGivenTime",
+    "PickInHand", "DropsJustified", "UsableTakesLetter", "RepeatPreservesComposition", "HostGivenTime",
     "ComboInHand", "InPlace", "NoFlicker", "DeployEnds", "WorkEnds", "NeverPickOverflow", "NeverWrittenInHand",
     "ReclaimOnlyIdle", "EventuallyAdmitted", "NeverReclaimed", "NeverEvicts",
     "AttemptEventuallyEnds", "WordEndResumes",
@@ -72,23 +72,23 @@ class Model:
 
 # ---------------------------------------------------------------- 理想输入法
 
-# 输入类型说明：P 拼音/码表字母，S 选字键，A 英文字母，C 控制键，X 带 Ctrl/Alt/Win 的组合键，
+# 输入类型说明：P 拼音/码表字母，R 字母 auto-repeat，S 选字键，A 英文字母，C 控制键，X 带 Ctrl/Alt/Win 的组合键，
 # M 鼠标选词，E 模式切换等事件，D/U 某个特定物理键（如 Shift）的按下与释放
 KEYS = {"P", "C"}
 PICKS = {"P", "S", "C", "M"}
-EVERY = {"P", "S", "A", "C", "X", "M", "E", "D", "U"}
+EVERY = {"P", "R", "S", "A", "C", "X", "M", "E", "D", "U"}
 
 ideal = Model("ideal", "InputMethod", spec="ISpecAll", constants=dict(
     Kinds=EVERY - {"D", "U"},   # 在理想层，D/U 与 E 没有语义区别
     MaxCtx=1,
     HostFaults=False,           # 宿主是否可能拒绝编辑
-    CanFill=False,              # 输出队列是否可能写满
+    CanFill=False,              # 是否可能因容量不足而拒收输入
 ))
 IDEAL = ["IInOrder", "IOnce", "ILettersKept"]
 
 ideal.holds("two-boxes", "理想规约本身满足输入有序与恰好一次语义", IDEAL, N=3, MaxCtx=2)
 ideal.holds("one-box", "不切换输入框且无故障时，输入字母不会丢失", IDEAL,
-            N=4, Kinds={"P", "S", "C", "M"})
+            N=4, Kinds={"P", "R", "S", "C", "M"})
 
 # -------------------------------------------------------------------- 协议
 
@@ -116,6 +116,8 @@ protocol.holds("crash", "Server 崩溃重启并切换新实例", PROTOCOL, MaxCo
 protocol.holds("expire", "断线期间 Server 侧 session 租约过期", PROTOCOL, MaxConn=2, MaxExpire=1)
 protocol.holds("focus", "输入途中切换焦点输入框", PROTOCOL, MaxCtx=2)
 protocol.holds("host", "宿主拒绝编辑请求或拦截重放按键", PROTOCOL, HostFaults=True)
+protocol.holds("auto-repeat", "字母 auto-repeat 与选字交错，限流不影响已接收内容", PROTOCOL,
+               Kinds={"P", "R", "S"}, Window=5)
 protocol.holds("overflow", "输出队列达到容量上限", PROTOCOL,
                N=4, Kinds={"P", "C", "E"}, Window=1, OutCap=2, HostFaults=True)
 protocol.holds("overflow-select", "输出队列已满时按选字键并切换输入框，也不会残留原始输入", PROTOCOL,
@@ -291,6 +293,15 @@ timed = Model("timed", "WeaselIpcTimed", spec="TSpec", constants=protocol.consta
     Beats=False,        # 仅在验证时钟推进活性时开启
 ))
 BOUNDS = ["HostStallBounded", "KeyBounded", "NoTimeLock", "UsableTakesLetter", "HostGivenTime"]
+
+repeat = replace(timed, constants=timed.constants | dict(
+    N=2, Kinds={"P", "R"}, SrvLat=NEVER, LinkFaults=False))
+repeat.holds("auto-repeat", "窗口仅剩预留槽位时限流字母 auto-repeat，普通按下与原有时限不受影响",
+             SAFETY + BOUNDS + ["RepeatPreservesComposition", "Refines"], Window=4)
+repeat.holds("auto-repeat-full", "窗口已满时，字母 auto-repeat 不得提前放弃未超时的 composition",
+             BOUNDS + ["RepeatPreservesComposition"], Window=1)
+repeat.breaks("auto-repeat-give-up", "窗口已满时收到字母 auto-repeat 就提前放弃未超时的 composition",
+              "RepeatPreservesComposition", Window=1, bug="RepeatForcesGiveUp")
 
 timed.holds("dead-server", "Server 永不响应且无看门狗时，按键处理与宿主等待仍有时间上界", SAFETY + BOUNDS,
             N=2, SrvLat=NEVER, Watchdog=False, MaxConn=2, MaxCrash=1, HostFaults=True)
