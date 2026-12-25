@@ -8,6 +8,18 @@ fn main() {
         .output(out.join("bindings.rs"))
         .filters([
             "Windows.Win32.DwmSetWindowAttribute",
+            "Windows.Win32.GetActiveWindow",
+            "Windows.Win32.CoCreateInstance",
+            "Windows.Win32.CLSCTX_INPROC_SERVER",
+            "Windows.Win32.FileOpenDialog",
+            "Windows.Win32.IFileDialog",
+            "Windows.Win32.IModalWindow",
+            "Windows.Win32.IShellItem",
+            "Windows.Win32.FOS_PICKFOLDERS",
+            "Windows.Win32.FOS_FORCEFILESYSTEM",
+            "Windows.Win32.SIGDN_FILESYSPATH",
+            "Windows.Win32.ERROR_CANCELLED",
+            "Windows.Win32.CoTaskMemFree",
             "Windows.Win32.FindWindowW",
             "Windows.Win32.PostMessageW",
             "Windows.Win32.WM_COMMAND",

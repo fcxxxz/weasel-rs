@@ -29,7 +29,11 @@ fn target(command: u32) -> Result<HSTRING, String> {
         USER_DIRECTORY | PROGRAM_DIRECTORY | LOG_DIRECTORY => {
             let paths = RuntimePaths::discover().map_err(|e| e.to_string())?;
             let path = match command {
-                USER_DIRECTORY => paths.user_data,
+                USER_DIRECTORY => {
+                    crate::settings::load(&paths, |w| crate::service_supervisor::diagnostic(&w))
+                        .user_data_dir()
+                        .map_or(paths.user_data, |dir| dir.to_owned())
+                }
                 LOG_DIRECTORY => paths.logs,
                 _ => paths.executable_directory,
             };

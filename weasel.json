@@ -9,6 +9,7 @@
   "input_mode_indicator_duration_ms": 800,
   "allow_rime_in_secure_fields": false,
   "show_tray_icon": false,
+  "user_data_dir": "",
   "themeSettings": {
     "abc": {},
     "eleven": {},

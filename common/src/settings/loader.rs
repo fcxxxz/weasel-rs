@@ -2,14 +2,14 @@
 //!
 //! 配置文件按顺序叠加：对象会递归合并，数组和标量会替换已有值；单个文件无效时保留
 //! 该文件应用前的配置。这里只检查文件、JSON 和传输大小；具体选项由消费组件校验。
+use crate::{
+    process::RuntimePaths,
+    settings::{ConfigSnapshot, merge},
+};
 use serde_json::Value;
 use std::{
     io::{self, Read},
     path::Path,
-};
-use weasel_common::{
-    process::RuntimePaths,
-    settings::{ConfigSnapshot, merge},
 };
 
 /// 单个覆盖配置文件允许读取的最大字节数（1 MiB）。
@@ -21,7 +21,7 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// 并继续使用此前有效的值。
 pub fn load(paths: &RuntimePaths, mut warn: impl FnMut(String)) -> ConfigSnapshot {
     // Also keep packaged defaults available to standalone cargo builds.
-    let mut value: Value = serde_json::from_str(include_str!("../../weasel.json"))
+    let mut value: Value = serde_json::from_str(include_str!("../../../weasel.json"))
         .expect("packaged settings must be valid JSON");
     for path in [
         paths.executable_directory.join("weasel.json"),
@@ -65,7 +65,7 @@ fn overlay_file(base: &mut Value, path: &Path) -> Result<(), String> {
     // 此处不理解 `theme`、`inline_preedit` 等业务选项。消费配置的组件负责验证
     // 自己使用的字段、报告错误并选择回退值。这里只保留 RPC 帧大小这一传输约束。
     // Leave room for protobuf fields when two individually valid files merge.
-    if next.to_string().len() > weasel_common::data_frame::MAX_FRAME_SIZE - 4096 {
+    if next.to_string().len() > crate::data_frame::MAX_FRAME_SIZE - 4096 {
         return Err("merged configuration exceeds RPC size limit".into());
     }
     *base = next;
@@ -73,5 +73,4 @@ fn overlay_file(base: &mut Value, path: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/settings.rs"]
 mod tests;

@@ -4,38 +4,39 @@ use crate::{catalog::Section, config::Document};
 use serde_json::Value;
 use weasel_common::settings::merge;
 
-pub struct Field {
-    /// 写入覆盖配置时使用的完整 JSON 路径，包含 section 的挂载路径。
+/// 每行共用的描述和继承值。当前覆盖由 Document 持有，未通过解析的草稿留在控件中。
+pub struct Entry {
     pub path: Vec<String>,
-    /// 表单标签；优先取 UI 元数据，其次取 schema 标题。
     pub title: String,
-    /// 供界面识别字段的本地键名，不包含挂载路径。
     pub key: String,
-    /// 面向用户的说明；JSON 控件会注明其编辑的是 JSON 值。
     pub description: String,
-    /// 选项控件可选值；数值枚举还会在末尾提供自定义输入项。
-    pub values: Vec<Value>,
-    /// 界面显示的继承项、枚举项或覆盖项标签。
-    pub choices: Vec<String>,
-    /// 当前覆盖项在 choices 中的索引；零表示继承。
-    pub selected: i32,
-    /// 当前有效值的编辑文本，供字符串、JSON 和自定义数值控件使用。
-    pub text: String,
-    /// 控件类别标识，如 color、choice、enum_number、string 或 json。
-    pub kind: String,
-    /// schema 是否将该字段声明为布尔值。
-    pub boolean: bool,
-    /// JSON 对象编辑器是否应使用多行输入。
-    pub multiline: bool,
-    /// 未被覆盖时的继承值文本。
-    pub inherited_text: String,
-    /// 继承值对应的选项索引；没有匹配项时可为负数。
-    pub inherited_selected: i32,
-    /// 颜色 schema 是否接受特殊值 `system`。
-    pub allow_system_color: bool,
-    /// 颜色 schema 是否接受浅色/深色成对对象。
-    pub adaptive_color: bool,
+    pub inherited: Value,
+    pub field: Field,
 }
+
+pub enum Field {
+    Boolean,
+    Choice(Vec<Choice>),
+    NumberChoice {
+        presets: Vec<Choice>,
+        custom_default: f64,
+    },
+    Text,
+    Directory,
+    Json {
+        multiline: bool,
+    },
+    Color {
+        allow_system: bool,
+        adaptive: bool,
+    },
+}
+
+pub struct Choice {
+    pub label: String,
+    pub value: Value,
+}
+
 /// 沿对象键逐层读取值；路径任一层不存在或不是对象时返回 `None`。
 pub fn at<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
     path.iter()
@@ -85,7 +86,7 @@ pub fn effective(section: &Section, doc: &Document) -> Value {
     value
 }
 /// 将字符串值原样显示，其他 JSON 值使用紧凑 JSON 表示。
-fn display(value: &Value) -> String {
+pub fn display(value: &Value) -> String {
     value
         .as_str()
         .map(str::to_owned)
@@ -94,7 +95,7 @@ fn display(value: &Value) -> String {
 /// 根据 section 的 rich schema 生成可编辑字段；仅从 patch 判断覆盖状态，base 作为继承值。
 ///
 /// schema 引用、字段深度和字段总数均受限；无效引用或超限时返回错误。
-pub fn fields(section: &Section, doc: &Document) -> Result<Vec<Field>, String> {
+pub fn fields(section: &Section, doc: &Document) -> Result<Vec<Entry>, String> {
     let mut base = section.metadata.defaults.clone();
     if let Some(value) = at(&doc.base, &section.mount) {
         merge(&mut base, value.clone());
@@ -125,7 +126,7 @@ fn collect(
     local: &[String],
     base: &Value,
     patch: &Value,
-    out: &mut Vec<Field>,
+    out: &mut Vec<Entry>,
     depth: usize,
 ) -> Result<(), String> {
     if depth > 16 || out.len() >= 256 {
@@ -170,173 +171,44 @@ fn collect(
     }
     let mut path = mount.to_vec();
     path.extend_from_slice(local);
-    let inherited = at(base, local).cloned().unwrap_or(Value::Null);
-    let current = at(patch, &path);
-    let color_input = annotation["widget"] == "color";
-    let branches = schema["oneOf"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| resolve(item, &metadata.richschema["schema"], 0))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let presets = branches.iter().find_map(|branch| branch["enum"].as_array());
-    let enum_number = !color_input
-        && branches.len() == 2
-        && presets.is_some()
-        && branches
-            .iter()
-            .any(|branch| branch["type"] == "number" || branch["type"] == "integer");
-    let custom_default = annotation["customDefault"]
-        .as_f64()
-        .or_else(|| {
-            branches
-                .iter()
-                .find_map(|branch| branch["default"].as_f64())
-        })
-        .or_else(|| {
-            branches
-                .iter()
-                .find_map(|branch| branch["minimum"].as_f64())
-        })
-        .unwrap_or(0.0)
-        .to_string();
-    let allow_system_color =
-        color_input && metadata.accepts(original_schema, &Value::String("system".into()))?;
-    let adaptive_color = color_input
-        && metadata.accepts(
-            original_schema,
-            &serde_json::json!({"light":"#112233", "dark":"#445566"}),
-        )?;
-    let values = if enum_number {
-        presets.cloned().unwrap_or_default()
-    } else if schema["type"] == "boolean" {
-        vec![Value::Bool(false), Value::Bool(true)]
+    let field = Field::from_schema(
+        schema,
+        original_schema,
+        annotation,
+        metadata,
+        at(patch, &path),
+    )?;
+    let key = if local.is_empty() {
+        "config".into()
     } else {
-        schema["enum"].as_array().cloned().unwrap_or_default()
+        local.join(".")
     };
-    let kind = if color_input {
-        "color"
-    } else if enum_number {
-        "enum_number"
-    } else if !values.is_empty() {
-        "choice"
-    } else if schema["type"] == "string" {
-        "string"
-    } else {
-        "json"
-    };
-    let mut choices = vec![format!(
-        "继承（{}）",
-        display(&inherited).chars().take(100).collect::<String>()
-    )];
-    let mut values = values;
-    if kind == "choice" || enum_number {
-        let labels = annotation["choices"].as_array();
-        choices.extend(values.iter().enumerate().map(|(index, value)| {
-            labels
-                .and_then(|labels| labels.get(index))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| display(value))
-        }));
-        if enum_number {
-            choices.push("自定义".into());
-        }
-    } else {
-        choices.push("覆盖".into());
+    let title = annotation["title"]
+        .as_str()
+        .or_else(|| schema["title"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if local.is_empty() {
+                "配置（JSON）".into()
+            } else {
+                local.join(" / ")
+            }
+        });
+    let mut description = schema["description"].as_str().unwrap_or("").to_owned();
+    if matches!(field, Field::Json { .. }) {
+        description.push_str("（JSON 值）");
     }
-    let selected = match current {
-        None => 0,
-        Some(value) if enum_number => values
-            .iter()
-            .position(|v| v == value)
-            .map(|i| i as i32 + 1)
-            .unwrap_or(values.len() as i32 + 1),
-        Some(value) if kind == "choice" => match values.iter().position(|v| v == value) {
-            Some(i) => (i + 1) as i32,
-            None => {
-                values.push(value.clone());
-                choices.push("原值（不符合当前约束）".into());
-                values.len() as i32
-            }
-        },
-        Some(_) => 1,
-    };
-    let value = current.unwrap_or(&inherited);
-    let inherited_selected = if enum_number {
-        values
-            .iter()
-            .position(|v| v == &inherited)
-            .map(|i| i as i32)
-            .unwrap_or(values.len() as i32)
-    } else {
-        values_for_index(schema, &inherited)
-    };
-    out.push(Field {
-        allow_system_color,
-        adaptive_color,
-        key: if local.is_empty() {
-            "config".into()
-        } else {
-            local.join(".")
-        },
+    out.push(Entry {
         path,
-        title: ui["fields"][pointer(local)]["title"]
-            .as_str()
-            .or_else(|| schema["title"].as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if local.is_empty() {
-                    "配置（JSON）".into()
-                } else {
-                    local.join(" / ")
-                }
-            }),
-        description: format!(
-            "{}{}",
-            schema["description"].as_str().unwrap_or(""),
-            if kind == "json" { "（JSON 值）" } else { "" }
-        ),
-        choices,
-        values,
-        selected,
-        text: if kind == "json" && schema["type"] == "object" {
-            serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-        } else if enum_number {
-            if value.is_number() {
-                value.to_string()
-            } else {
-                custom_default.clone()
-            }
-        } else if kind == "string" {
-            display(value)
-        } else {
-            value.to_string()
-        },
-        kind: kind.into(),
-        boolean: schema["type"] == "boolean",
-        multiline: kind == "json" && schema["type"] == "object",
-        inherited_text: if kind == "json" && schema["type"] == "object" {
-            serde_json::to_string_pretty(&inherited).unwrap_or_else(|_| inherited.to_string())
-        } else if enum_number {
-            if inherited.is_number() {
-                inherited.to_string()
-            } else {
-                custom_default
-            }
-        } else if kind == "string" {
-            display(&inherited)
-        } else {
-            inherited.to_string()
-        },
-        inherited_selected,
+        title,
+        key,
+        description,
+        inherited: at(base, local).cloned().unwrap_or(Value::Null),
+        field,
     });
     Ok(())
 }
+
 /// 将本地字段路径编码为 JSON Pointer 片段序列，转义键中的 `~` 与 `/`。
 fn pointer(path: &[String]) -> String {
     path.iter()
@@ -344,47 +216,124 @@ fn pointer(path: &[String]) -> String {
         .collect()
 }
 impl Field {
-    /// 返回当前覆盖在选项控件中的位置；继承状态映射到继承值的位置。
-    pub fn display_selected(&self) -> i32 {
-        if self.selected == 0 {
-            self.inherited_selected
+    fn from_schema(
+        schema: &Value,
+        original_schema: &Value,
+        annotation: &Value,
+        metadata: &crate::metadata::Metadata,
+        current: Option<&Value>,
+    ) -> Result<Self, String> {
+        if annotation["widget"] == "color" {
+            return Ok(Self::Color {
+                allow_system: metadata.accepts(original_schema, &serde_json::json!("system"))?,
+                adaptive: metadata.accepts(
+                    original_schema,
+                    &serde_json::json!({"light":"#112233", "dark":"#445566"}),
+                )?,
+            });
+        }
+        let choices = |values: &[Value]| -> Vec<Choice> {
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, value)| Choice {
+                    label: annotation["choices"][i]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| display(value)),
+                    value: value.clone(),
+                })
+                .collect()
+        };
+        let branches = schema["oneOf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|branch| resolve(branch, &metadata.richschema["schema"], 0))
+            .collect::<Result<Vec<_>, _>>()?;
+        if branches.len() == 2
+            && let Some(presets) = branches.iter().find_map(|branch| branch["enum"].as_array())
+            && branches
+                .iter()
+                .any(|branch| branch["type"] == "number" || branch["type"] == "integer")
+        {
+            let custom_default = annotation["customDefault"]
+                .as_f64()
+                .or_else(|| {
+                    branches
+                        .iter()
+                        .find_map(|branch| branch["default"].as_f64())
+                })
+                .or_else(|| {
+                    branches
+                        .iter()
+                        .find_map(|branch| branch["minimum"].as_f64())
+                })
+                .unwrap_or(0.0);
+            return Ok(Self::NumberChoice {
+                presets: choices(presets),
+                custom_default,
+            });
+        }
+        if schema["type"] == "boolean" {
+            return Ok(Self::Boolean);
+        }
+        if let Some(values) = schema["enum"].as_array().filter(|v| !v.is_empty()) {
+            let mut options = choices(values);
+            if let Some(value) = current.filter(|value| !values.contains(value)) {
+                options.push(Choice {
+                    label: "原值（不符合当前约束）".into(),
+                    value: value.clone(),
+                });
+            }
+            return Ok(Self::Choice(options));
+        }
+        if schema["type"] == "string" && annotation["widget"] == "directory" {
+            Ok(Self::Directory)
+        } else if schema["type"] == "string" {
+            Ok(Self::Text)
         } else {
-            self.selected - 1
+            Ok(Self::Json {
+                multiline: schema["type"] == "object",
+            })
         }
     }
-    /// 将界面选择和文本解析为待写入值；`None` 表示移除覆盖并恢复继承。
-    ///
-    /// 自定义数值必须是有限浮点数；JSON 文本最多 16 KiB。无效索引、数值或 JSON
-    /// 返回错误，不产生部分结果。
+
+    /// 控件索引从 1 开始，0 表示移除覆盖。数值预设的最后一项是自定义输入。
     pub fn value(&self, selected: i32, text: &str) -> Result<Option<Value>, String> {
         if selected == 0 {
             return Ok(None);
         }
-        if self.kind == "enum_number" && selected == self.values.len() as i32 + 1 {
-            let size: f64 = text.trim().parse().map_err(|_| "请输入有效数值")?;
-            if !size.is_finite() {
-                return Err("请输入有限数值".into());
+        let index = usize::try_from(selected).map_err(|_| "无效选项")? - 1;
+        let value = match self {
+            Self::Boolean => match index {
+                0 => Value::Bool(false),
+                1 => Value::Bool(true),
+                _ => return Err("无效选项".into()),
+            },
+            Self::NumberChoice { presets, .. } if index == presets.len() => {
+                let number: f64 = text.trim().parse().map_err(|_| "请输入有效数值")?;
+                if !number.is_finite() {
+                    return Err("请输入有限数值".into());
+                }
+                serde_json::json!(number)
             }
-            return Ok(Some(serde_json::json!(size)));
-        }
-        if self.kind == "choice" || self.kind == "enum_number" {
-            return self
-                .values
-                .get((selected - 1) as usize)
-                .cloned()
-                .map(Some)
-                .ok_or("无效选项".into());
-        }
-        if text.len() > 16384 {
-            return Err("单个字段超过 16 KiB，请使用配置文件编辑".into());
-        }
-        if self.kind == "string" {
-            Ok(Some(Value::String(text.into())))
-        } else {
-            serde_json::from_str(text)
-                .map(Some)
-                .map_err(|e| e.to_string())
-        }
+            Self::Choice(options)
+            | Self::NumberChoice {
+                presets: options, ..
+            } => options.get(index).ok_or("无效选项")?.value.clone(),
+            Self::Text | Self::Directory | Self::Json { .. } | Self::Color { .. } => {
+                if text.len() > 16 * 1024 {
+                    return Err("单个字段超过 16 KiB，请使用配置文件编辑".into());
+                }
+                if matches!(self, Self::Text | Self::Directory) {
+                    Value::String(text.into())
+                } else {
+                    serde_json::from_str(text).map_err(|e| e.to_string())?
+                }
+            }
+        };
+        Ok(Some(value))
     }
 }
 
@@ -411,18 +360,6 @@ fn resolve(schema: &Value, root: &Value, depth: usize) -> Result<Value, String> 
         }
     }
     Ok(result)
-}
-
-/// 为布尔或枚举值查找控件索引；找不到枚举值时返回 `-1`。
-fn values_for_index(schema: &Value, value: &Value) -> i32 {
-    if schema["type"] == "boolean" {
-        return i32::from(value == true);
-    }
-    schema["enum"]
-        .as_array()
-        .and_then(|a| a.iter().position(|v| v == value))
-        .map(|i| i as i32)
-        .unwrap_or(-1)
 }
 
 #[cfg(test)]
@@ -462,15 +399,26 @@ mod tests {
         )
         .unwrap();
         let color = fields.iter().find(|f| f.key == "ink").unwrap();
-        assert_eq!(color.kind, "color");
         assert_eq!(color.title, "墨色");
-        assert!(color.adaptive_color);
-        assert!(!color.allow_system_color);
-        let scale = fields.iter().find(|f| f.key == "scale").unwrap();
-        assert_eq!(scale.kind, "enum_number");
-        assert_eq!(scale.text, "12");
-        assert_eq!(scale.display_selected(), 0);
+        assert!(matches!(
+            color.field,
+            Field::Color {
+                adaptive: true,
+                allow_system: false
+            }
+        ));
+        let scale = &fields.iter().find(|f| f.key == "scale").unwrap().field;
+        assert!(matches!(
+            scale,
+            Field::NumberChoice {
+                custom_default: 12.0,
+                ..
+            }
+        ));
+        assert_eq!(scale.value(1, "").unwrap(), Some(json!("tiny")));
         assert_eq!(scale.value(3, "17").unwrap(), Some(json!(17.0)));
+        assert!(scale.value(3, "NaN").is_err());
+        assert!(scale.value(4, "17").is_err());
         assert_eq!(scale.value(0, "17").unwrap(), None);
         assert!(resolve(&json!({"$ref":"#"}), &json!({"$ref":"#"}), 0).is_err());
         // 内置描述与后加载的 WASM 描述走同一路径。
@@ -506,13 +454,17 @@ mod tests {
                 0,
             )
             .unwrap();
-            let colors: Vec<_> = fields.iter().filter(|f| f.kind == "color").collect();
-            assert_eq!(colors.len(), expected_count);
-            assert!(
-                colors
-                    .iter()
-                    .all(|f| f.adaptive_color && f.allow_system_color == expected_system)
-            );
+            let colors: Vec<_> = fields
+                .iter()
+                .filter_map(|entry| match entry.field {
+                    Field::Color {
+                        allow_system,
+                        adaptive,
+                    } => Some((allow_system, adaptive)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(colors, vec![(expected_system, true); expected_count]);
         }
     }
 }

@@ -3,6 +3,8 @@
 //! 安装器调用的维护命令在初始化托盘和托管子进程之前处理，避免短命任务意外启动常驻服务。
 #![windows_subsystem = "windows"]
 
+use weasel_common::settings;
+
 mod child_process;
 mod installer;
 mod lifecycle;
@@ -11,7 +13,6 @@ mod operations;
 mod runtime;
 mod service_rpc;
 mod service_supervisor;
-mod settings;
 mod settings_rpc;
 mod shortcut;
 mod shutdown;

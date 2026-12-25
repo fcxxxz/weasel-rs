@@ -12,6 +12,7 @@ mod frame;
 mod metadata;
 mod updater;
 mod wasm_modules;
+use form::{Entry, Field};
 use slint::{ComponentHandle, Model, VecModel};
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 use weasel_common::process::RuntimePaths;
@@ -30,7 +31,7 @@ struct State {
     /// 配置项目录及其分区元数据。
     catalog: catalog::Catalog,
     /// 与完整 UI 行模型按索引对应的编辑字段。
-    fields: Vec<form::Field>,
+    fields: Vec<Entry>,
     /// 每个字段所属的目录分区索引，与 `fields` 同步增长。
     owners: Vec<usize>,
     /// 自上次成功保存以来发生改动的分区索引。
@@ -44,6 +45,78 @@ struct State {
     /// 界面当前选择的自动更新值，成功写入后同步到 `auto_update_saved`。
     auto_update_pending: bool,
 }
+impl SettingField {
+    /// 从文档同步控件。仅在初次显示、恢复继承或其他控件修改文档时调用，保留输入中的原文。
+    fn sync(&mut self, entry: &Entry, patch: &serde_json::Value) {
+        let current = form::at(patch, &entry.path);
+        self.overridden = current.is_some();
+        let value = current.unwrap_or(&entry.inherited);
+        self.editor = match &entry.field {
+            Field::Boolean => {
+                self.checked = value == true;
+                Editor::Toggle
+            }
+            Field::Choice(choices)
+            | Field::NumberChoice {
+                presets: choices, ..
+            } => {
+                let mut labels: Vec<slint::SharedString> = choices
+                    .iter()
+                    .map(|choice| choice.label.as_str().into())
+                    .collect();
+                let selected = choices.iter().position(|choice| &choice.value == value);
+                let editor = if let Field::NumberChoice { custom_default, .. } = &entry.field {
+                    self.selected = selected.unwrap_or(choices.len()) as i32;
+                    labels.push("自定义".into());
+                    self.text = if value.is_number() {
+                        value.to_string()
+                    } else {
+                        custom_default.to_string()
+                    }
+                    .into();
+                    Editor::NumberChoice
+                } else {
+                    self.selected = selected.map_or(-1, |i| i as i32);
+                    Editor::Choice
+                };
+                self.choices = Rc::new(VecModel::from(labels)).into();
+                editor
+            }
+            Field::Directory => {
+                self.text = form::display(value).into();
+                Editor::Directory
+            }
+            Field::Text => {
+                self.text = form::display(value).into();
+                Editor::TextInput
+            }
+            Field::Json { .. } if entry.path == ["app_options"] => Editor::AppOptions,
+            Field::Json { .. } if entry.path == ["themeSettings", "wasm", "modules"] => {
+                Editor::WasmModules
+            }
+            Field::Json { multiline: true } => {
+                self.text = serde_json::to_string_pretty(value)
+                    .unwrap_or_else(|_| value.to_string())
+                    .into();
+                Editor::Multiline
+            }
+            Field::Json { multiline: false } => {
+                self.text = value.to_string().into();
+                Editor::TextInput
+            }
+            Field::Color {
+                allow_system,
+                adaptive,
+            } => {
+                self.allow_system_color = *allow_system;
+                self.adaptive_color = *adaptive;
+                self.text = value.to_string().into();
+                Editor::ColorInput
+            }
+        };
+    }
+}
+
 impl State {
     /// 根据有效配置重建应用选项行，并保留已有行的展开状态。
     ///
@@ -131,11 +204,11 @@ impl State {
     fn show(&mut self, ui: &SettingsWindow) -> Result<(), String> {
         let mut rows = Vec::new();
         for (index, section) in self.catalog.sections.iter().enumerate() {
-            for (offset, field) in form::fields(section, &self.document)?
+            for (offset, entry) in form::fields(section, &self.document)?
                 .into_iter()
                 .enumerate()
             {
-                rows.push(SettingField {
+                let mut row = SettingField {
                     source_index: self.fields.len() as i32,
                     section: if offset == 0 {
                         section.title.clone().into()
@@ -143,31 +216,14 @@ impl State {
                         "".into()
                     },
                     shown: self.visible(index),
-                    title: field.title.clone().into(),
-                    key: field.key.clone().into(),
-                    description: field.description.clone().into(),
-                    choices: Rc::new(VecModel::from(
-                        field
-                            .choices
-                            .iter()
-                            .skip(1)
-                            .map(|s| s.clone().into())
-                            .collect::<Vec<_>>(),
-                    ))
-                    .into(),
-                    selected: field.display_selected(),
-                    checked: field.display_selected() == 1,
-                    overridden: field.selected != 0,
-                    boolean: field.boolean,
-                    text: field.text.clone().into(),
-                    text_input: field.kind != "choice" && field.kind != "enum_number",
-                    enum_number: field.kind == "enum_number",
-                    color_input: field.kind == "color",
-                    allow_system_color: field.allow_system_color,
-                    adaptive_color: field.adaptive_color,
-                    multiline: field.multiline,
-                });
-                self.fields.push(field);
+                    title: entry.title.as_str().into(),
+                    key: entry.key.as_str().into(),
+                    description: entry.description.as_str().into(),
+                    ..Default::default()
+                };
+                row.sync(&entry, &self.document.patch);
+                rows.push(row);
+                self.fields.push(entry);
                 self.owners.push(index);
             }
         }
@@ -200,6 +256,27 @@ impl State {
         }
     }
 }
+fn pick_directory() -> windows_core::Result<Option<String>> {
+    use bindings::*;
+    let _sta = weasel_common::comrt::ComApartment::initialize_sta()?;
+    unsafe {
+        let dialog: IFileDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER as _)?;
+        dialog
+            .SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        let result = dialog.Show(Some(GetActiveWindow()));
+        if result == windows_core::WIN32_ERROR(ERROR_CANCELLED as u32).to_hresult() {
+            return Ok(None);
+        }
+        result.ok()?;
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = name.to_string();
+        CoTaskMemFree(name.as_ptr().cast());
+        path.map(Some).map_err(Into::into)
+    }
+}
+
 /// 初始化原生窗口后启动 Slint 事件循环；配置目录在后台线程读取。
 ///
 /// 所有 UI 状态和回调均留在事件循环线程，后台任务通过容量为 1 的通道回传结果。
@@ -239,6 +316,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_string()
             .into(),
     );
+    let weak = window.as_weak();
+    window.on_browse_directory(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        match pick_directory() {
+            Ok(Some(path)) => ui.invoke_changed(index, 1, path.into()),
+            Ok(None) => {}
+            Err(error) => ui.set_status(format!("无法选择文件夹：{error}").into()),
+        }
+    });
     let state = Rc::new(RefCell::new(None::<State>));
     {
         let state = state.clone();
@@ -251,24 +337,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(state) = guard.as_mut() else {
                 return;
             };
-            let Some(field) = state.fields.get_mut(index as usize) else {
+            let Some(entry) = state.fields.get(index as usize) else {
                 return;
             };
-            field.selected = selected;
-            field.text = text.to_string();
-            let result = field
+            let result = entry
+                .field
                 .value(selected, text.as_str())
-                .and_then(|value| form::assign(&mut state.document.patch, &field.path, value));
-            if selected == 0 && result.is_ok() {
-                field.text = field.inherited_text.clone();
-            }
+                .and_then(|value| form::assign(&mut state.document.patch, &entry.path, value));
             state.changed.insert(state.owners[index as usize]);
             let model = ui.get_fields();
             if let Some(mut row) = model.row_data(index as usize) {
-                row.selected = field.display_selected();
-                row.checked = field.display_selected() == 1;
-                row.overridden = selected != 0;
-                row.text = field.text.clone().into();
+                if selected == 0 {
+                    row.sync(entry, &state.document.patch);
+                } else {
+                    row.selected = selected - 1;
+                    row.checked = selected == 2;
+                    row.overridden = true;
+                    row.text = text;
+                }
                 model.set_row_data(index as usize, row);
             }
             ui.set_dirty(true);
@@ -435,35 +521,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_invalid(!state.invalid.is_empty() || !state.module_errors.is_empty());
             state.changed.insert(0);
             ui.set_dirty(true);
-            // 使用模块同时同步原有 theme 字段及主题分区，不重新读取描述。
-            let effective = state.document.effective();
-            for (i, field) in state.fields.iter_mut().enumerate() {
-                if kind == "remove"
-                    && field.path.len() >= 5
-                    && field.path[..3] == ["themeSettings", "wasm", "modules"]
-                    && field.path[3] == id.as_str()
-                {
-                    field.selected = 0;
-                    field.text = field.inherited_text.clone();
+            // 模块操作只同步受影响的控件，保留其他字段的未完成输入。
+            let model = ui.get_fields();
+            for (i, entry) in state.fields.iter().enumerate() {
+                let removed = kind == "remove"
+                    && entry.path.len() >= 5
+                    && entry.path[..3] == ["themeSettings", "wasm", "modules"]
+                    && entry.path[3] == id.as_str();
+                let selected = kind == "select" && entry.path == ["themeSettings", "wasm", "theme"];
+                if removed || selected {
                     state.invalid.remove(&i);
-                    if let Some(mut row) = ui.get_fields().row_data(i) {
-                        row.text = field.text.clone().into();
-                        row.selected = field.display_selected();
-                        row.checked = field.display_selected() == 1;
-                        row.overridden = false;
-                        ui.get_fields().set_row_data(i, row);
-                    }
-                }
-                if kind == "select" && field.path == ["themeSettings", "wasm", "theme"] {
-                    field.text = effective["themeSettings"]["wasm"]["theme"]
-                        .as_str()
-                        .unwrap_or("")
-                        .into();
-                    field.selected = 1;
-                    if let Some(mut row) = ui.get_fields().row_data(i) {
-                        row.text = field.text.clone().into();
-                        row.overridden = true;
-                        ui.get_fields().set_row_data(i, row);
+                    if let Some(mut row) = model.row_data(i) {
+                        row.sync(entry, &state.document.patch);
+                        model.set_row_data(i, row);
                     }
                 }
             }
@@ -623,4 +693,36 @@ fn finish_app_edit(state: &mut State, ui: &SettingsWindow, result: Result<(), St
         }
         Err(error) => ui.set_status(error.into()),
     }
+}
+
+#[test]
+fn resetting_custom_number_restores_preset_and_default_input() {
+    use serde_json::json;
+    let entry = Entry {
+        path: vec!["size".into()],
+        key: "size".into(),
+        title: "字号".into(),
+        description: String::new(),
+        inherited: json!("small"),
+        field: Field::NumberChoice {
+            presets: vec![form::Choice {
+                label: "小".into(),
+                value: json!("small"),
+            }],
+            custom_default: 14.0,
+        },
+    };
+    let mut row = SettingField::default();
+    let mut patch = json!({"size": 20});
+    row.sync(&entry, &patch);
+    assert_eq!(row.editor, Editor::NumberChoice);
+    assert!(row.overridden);
+    assert_eq!(row.selected, 1);
+    assert_eq!(row.text, "20");
+
+    form::assign(&mut patch, &entry.path, entry.field.value(0, "").unwrap()).unwrap();
+    row.sync(&entry, &patch);
+    assert!(!row.overridden);
+    assert_eq!(row.selected, 0);
+    assert_eq!(row.text, "14");
 }

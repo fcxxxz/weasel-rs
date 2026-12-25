@@ -2,9 +2,15 @@
 //!
 //! [`ConfigSnapshot`] 持有不可变 JSON 配置，查询结果借用快照中的值；合并主题默认值
 //! 会创建新快照，不修改原快照。配置从何处取得由各个消费组件决定。
+mod loader;
+pub use loader::load;
+
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{
+    path::{Component, Path, Prefix},
+    sync::Arc,
+};
 
 /// 可廉价克隆的不可变配置快照。
 ///
@@ -17,6 +23,22 @@ impl ConfigSnapshot {
     /// 将 JSON 值封装为共享的只读快照。
     pub fn new(value: Value) -> Self {
         Self(Arc::new(value))
+    }
+    /// 返回为 librime 指定的 user_data_dir，留空时不覆盖默认路径。
+    pub fn user_data_dir(&self) -> Option<&Path> {
+        let value = self.0.get("user_data_dir")?;
+        if value == "" {
+            return None;
+        }
+        if let Some(path) = value.as_str().map(Path::new)
+            && path.is_absolute()
+            && let Some(Component::Prefix(prefix)) = path.components().next()
+            && matches!(prefix.kind(), Prefix::Disk(_))
+        {
+            return Some(path);
+        }
+        tracing::warn!("invalid user_data_dir, using default directory");
+        None
     }
     /// 解析 JSON 根对象并构造配置快照。
     pub fn from_json(json: &str) -> Result<Self, String> {

@@ -3,7 +3,8 @@ import { AppOptions, AppEntry, IconAction } from "app-options.slint";
 import { ColorEditor } from "color-editor.slint";
 import { WasmModules, WasmEntry } from "wasm-modules.slint";
 export { ColorCodec } from "color-editor.slint";
-export struct SettingField { source-index: int, section: string, shown: bool, title: string, key: string, description: string, choices: [string], selected: int, checked: bool, text: string, text-input: bool, boolean: bool, overridden: bool, enum-number: bool, color-input: bool, allow-system-color: bool, adaptive-color: bool, multiline: bool }
+export enum Editor { toggle, choice, number-choice, text-input, directory, multiline, color-input, app-options, wasm-modules }
+export struct SettingField { source-index: int, section: string, shown: bool, title: string, key: string, description: string, choices: [string], selected: int, checked: bool, text: string, editor: Editor, overridden: bool, allow-system-color: bool, adaptive-color: bool }
 export component SettingsWindow inherits Window {
     title: "小狼毫RS：设置";
     default-font-family: "Microsoft YaHei UI";
@@ -33,6 +34,7 @@ export component SettingsWindow inherits Window {
     callback app-remove(string);
     callback app-edit(string, string, bool, bool);
     callback changed(int, int, string);
+    callback browse-directory(int);
     callback update-changed(bool);
     callback loaded();
     callback save(bool);
@@ -64,19 +66,19 @@ export component SettingsWindow inherits Window {
                         spacing: 0px;
                         Text { text: field.section; font-size: 20px; font-weight: 600; }
                     }
-                    if field.key == "app_options": AppOptions {
+                    if field.editor == Editor.app-options: AppOptions {
                         enabled: root.editable;
                         entries: root.apps;
                         add() => { root.new-app-name = ""; root.app-add-error = ""; add-popup.show(); }
                         remove(name) => { root.app-remove(name); }
                         edit(name, key, value, reset) => { root.app-edit(name, key, value, reset); }
                     }
-                    if field.key == "modules": WasmModules {
+                    if field.editor == Editor.wasm-modules: WasmModules {
                         enabled: root.editable;
                         entries: root.wasm-modules;
                         action(kind, id, key, value) => { return root.module-action(kind, id, key, value); }
                     }
-                    if field.multiline && field.key != "app_options" && field.key != "modules": Rectangle {
+                    if field.editor == Editor.multiline: Rectangle {
                         background: Palette.control-background;
                         border-radius: 6px;
                         vertical-stretch: 0;
@@ -105,7 +107,7 @@ export component SettingsWindow inherits Window {
                             }
                         }
                     }
-                    if !field.multiline && field.key != "app_options" && field.key != "modules": Rectangle {
+                    if field.editor != Editor.multiline && field.editor != Editor.app-options && field.editor != Editor.wasm-modules: Rectangle {
                       vertical-stretch: 0;
                       border-radius: 6px;
                       background: Palette.control-background;
@@ -121,8 +123,32 @@ export component SettingsWindow inherits Window {
                         Text { text: field.title; font-size: 17px; font-weight: 600; wrap: word-wrap; }
                         Text { text: field.key; font-size: 12px; opacity: 0.65; wrap: word-wrap; }
                         if field.description != "": Text { text: field.description; font-size: 12px; opacity: 0.75; wrap: word-wrap; }
+                        if field.editor == Editor.directory: HorizontalLayout {
+                            padding-top: 8px;
+                            spacing: 12px;
+                            vertical-stretch: 0;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                accessible-label: field.title;
+                                enabled: root.editable;
+                                text <=> field.text;
+                                edited => { root.changed(field.source-index, 1, self.text); }
+                            }
+                            Button {
+                                text: "浏览…";
+                                accessible-label: "选择" + field.title;
+                                enabled: root.editable;
+                                clicked => { root.browse-directory(field.source-index); }
+                            }
+                            IconAction {
+                                icon: @image-url("reset_settings.svg");
+                                label: "清除覆盖，恢复继承";
+                                enabled: root.editable && field.overridden;
+                                clicked => { root.changed(field.source-index, 0, ""); }
+                            }
+                        }
                       }
-                      if field.color-input: ColorEditor {
+                      if field.editor == Editor.color-input: ColorEditor {
                         allow-system: field.allow-system-color;
                         adaptive: field.adaptive-color;
                         min-height: 32px;
@@ -130,8 +156,8 @@ export component SettingsWindow inherits Window {
                         value: field.text;
                         edited(value) => { root.changed(field.source-index, 1, value); }
                       }
-                      if !field.color-input: Rectangle {
-                        width: field.enum-number && field.selected == field.choices.length - 1 ? 250px : field.boolean ? 44px : field.text-input ? 210px : 160px;
+                      if field.editor != Editor.color-input && field.editor != Editor.directory: Rectangle {
+                        width: field.editor == Editor.number-choice && field.selected == field.choices.length - 1 ? 250px : field.editor == Editor.toggle ? 44px : field.editor == Editor.text-input ? 210px : 160px;
                         min-height: 32px;
                         horizontal-stretch: 0;
                     HorizontalLayout {
@@ -140,7 +166,7 @@ export component SettingsWindow inherits Window {
                         y: (parent.height - self.height) / 2;
                         spacing: 10px;
                         padding: 0px;
-                    if field.boolean: Switch {
+                    if field.editor == Editor.toggle: Switch {
                         width: 44px;
                         height: 32px;
                         enabled: root.editable;
@@ -148,7 +174,7 @@ export component SettingsWindow inherits Window {
                         vertical-stretch: 0;
                         toggled => { root.changed(field.source-index, self.checked ? 2 : 1, ""); }
                     }
-                    if !field.boolean && !field.text-input: ComboBox {
+                    if field.editor == Editor.choice || field.editor == Editor.number-choice: ComboBox {
                         width: 160px;
                         height: 32px;
                         enabled: root.editable;
@@ -158,7 +184,7 @@ export component SettingsWindow inherits Window {
                         horizontal-stretch: 0;
                         selected(value) => { root.changed(field.source-index, self.current-index + 1, field.text); }
                     }
-                    if field.text-input: LineEdit {
+                    if field.editor == Editor.text-input: LineEdit {
                         width: parent.width;
                         height: 32px;
                         enabled: root.editable;
@@ -168,7 +194,7 @@ export component SettingsWindow inherits Window {
                         text <=> field.text;
                         edited => { root.changed(field.source-index, 1, self.text); }
                     }
-                    if field.enum-number && field.selected == field.choices.length - 1: LineEdit {
+                    if field.editor == Editor.number-choice && field.selected == field.choices.length - 1: LineEdit {
                         width: 80px;
                         height: 32px;
                         enabled: root.editable;
@@ -178,7 +204,7 @@ export component SettingsWindow inherits Window {
                     }
                     }
                       }
-                      Rectangle {
+                      if field.editor != Editor.directory: Rectangle {
                         width: 32px;
                         min-height: 32px;
                         horizontal-stretch: 0;

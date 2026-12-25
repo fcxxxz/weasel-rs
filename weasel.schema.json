@@ -66,6 +66,13 @@
       "title": "显示托盘图标",
       "default": false
     },
+    "user_data_dir": {
+      "type": "string",
+      "title": "用户数据目录",
+      "description": "填写本地绝对路径，留空使用默认值 %APPDATA%\\Weasel-RS\\Rime。weasel.custom.json 和 WASM 主题仍存于默认目录中。",
+      "pattern": "^(?:[A-Za-z]:[\\\\/][^:*?\"<>|\\x00-\\x1f]*)?$",
+      "default": ""
+    },
     "inline_preedit": {
       "description": "是否在宿主编辑框内联显示预编辑文本",
       "type": "boolean",
@@ -243,6 +250,7 @@
     "input_mode_indicator_duration_ms": 800,
     "allow_rime_in_secure_fields": false,
     "show_tray_icon": false,
+    "user_data_dir": "",
     "themeSettings": {
       "abc": {},
       "eleven": {},

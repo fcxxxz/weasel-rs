@@ -37,6 +37,7 @@ use weasel_common::{
     },
     process::{RuntimePaths, SingleInstance},
     rpc::{RpcClient, RpcServer, default_pipe_name, try_default_broker_pipe_name},
+    settings::{self, ConfigSnapshot},
 };
 /// 可同时接纳的活动客户端上限；等待接纳的连接另受 `admission::PENDING_LIMIT` 限制。
 const MAX_CONNECTIONS: usize = 128;
@@ -45,7 +46,7 @@ const MAX_CONNECTIONS: usize = 128;
 ///
 /// 整个连接与请求流程最多等待两秒；连接失败、响应类型不符、配置缺失或 JSON 无效时
 /// 返回可用于诊断的错误，由调用方决定是否退回 Rime 默认配置。
-async fn load_broker_settings() -> Result<weasel_common::settings::ConfigSnapshot, String> {
+async fn load_broker_settings() -> Result<ConfigSnapshot, String> {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         let pipe = try_default_broker_pipe_name().map_err(|error| error.to_string())?;
         let client = RpcClient::connect_as_with_timeout(
@@ -85,7 +86,7 @@ async fn load_broker_settings() -> Result<weasel_common::settings::ConfigSnapsho
                 eprintln!("weasel-server: could not report invalid settings: {error}");
             }
         }
-        Ok(weasel_common::settings::ConfigSnapshot::new(value))
+        Ok(ConfigSnapshot::new(value))
     })
     .await
     .map_err(|_| "configuration query timed out".to_owned())?
@@ -406,9 +407,9 @@ fn main() -> std::process::ExitCode {
 async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
     let deploy_ui_mode = args.iter().any(|arg| arg == "--deploy-ui");
     let deploy_mode = args.iter().any(|arg| arg == "--deploy");
-    let paths = RuntimePaths::discover()?;
-    paths.ensure()?;
+    let mut paths = RuntimePaths::discover()?;
     if deploy_ui_mode {
+        paths.ensure()?;
         init_logging(&paths, &format!("deploy-ui-{}", std::process::id()))?;
         return deploy_ui::run().map_err(Into::into);
     }
@@ -422,6 +423,19 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Er
             return Ok(());
         }
     };
+    let settings = match load_broker_settings().await {
+        Ok(settings) => Some(settings),
+        // 安装后的首次部署可能早于 Broker 启动。
+        Err(_) if deploy_mode => Some(settings::load(&paths, |warning| eprintln!("{warning}"))),
+        Err(error) => {
+            eprintln!("weasel-server: broker settings unavailable: {error}; using Rime defaults");
+            None
+        }
+    };
+    if let Some(dir) = settings.as_ref().and_then(ConfigSnapshot::user_data_dir) {
+        paths.user_data = dir.to_owned();
+    }
+    paths.ensure()?;
     if deploy_mode {
         return std::thread::Builder::new()
             .name("rime-deploy".into())
@@ -434,7 +448,7 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Er
             .map_err(|_| "deployment thread panicked")?
             .map_err(Into::into);
     }
-    serve(paths).await.map_err(Into::into)
+    serve(paths, settings).await.map_err(Into::into)
 }
 
 /// 按运行时路径为指定组件安装日志订阅器。
@@ -454,19 +468,12 @@ fn init_logging(paths: &RuntimePaths, component: &str) -> Result<(), String> {
 ///
 /// 监听器错误会在引擎完成关闭后返回；broker 失联、收到关闭请求或引擎结束则进入
 /// 清理流程。关闭响应最多排空 250 毫秒，连接读取任务与渲染桥接任务都会被终止并汇合。
-async fn serve(paths: RuntimePaths) -> Result<(), String> {
+async fn serve(paths: RuntimePaths, settings: Option<ConfigSnapshot>) -> Result<(), String> {
     let (parent_exit, mut parent_dead) = tokio::sync::oneshot::channel();
     let _parent_watch = weasel_common::service_owner::ParentWatch::start(move || {
         let _ = parent_exit.send(());
     })
     .map_err(|e| e.to_string())?;
-    let settings = match load_broker_settings().await {
-        Ok(settings) => Some(settings),
-        Err(error) => {
-            eprintln!("weasel-server: broker settings unavailable: {error}; using Rime defaults");
-            None
-        }
-    };
     let (publisher, snapshots) = renderer_bridge::RendererPublisher::channel();
     let capability = publisher.clone();
     let eager_renderer = match settings.as_ref() {

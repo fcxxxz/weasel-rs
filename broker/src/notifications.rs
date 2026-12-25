@@ -32,7 +32,7 @@ struct State {
 /// broker 允许用户从通知中确认执行的受控动作。
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum NotificationAction {
-    /// 打开 Rime 用户数据目录，以便修复 `weasel.custom.json`。
+    /// 打开用户数据目录。
     OpenUserDirectory,
 }
 
@@ -40,7 +40,7 @@ impl NotificationAction {
     /// 返回 Toast 操作按钮使用的本地化文字。
     fn label(self) -> &'static str {
         match self {
-            Self::OpenUserDirectory => "打开用户配置文件夹",
+            Self::OpenUserDirectory => "打开用户文件夹",
         }
     }
 
