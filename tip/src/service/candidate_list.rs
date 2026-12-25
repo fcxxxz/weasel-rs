@@ -43,7 +43,9 @@ const MAX_UPDATES: u32 = 8;
 struct CandidateList {
     state: Arc<ContextState>,
     page: Mutex<CandidatePage>,
-    is_shown: AtomicBool,
+    is_allowed: AtomicBool,
+    /// Renderer 确认当前列表可见的截止时间。
+    visible_until: Arc<AtomicU64>,
     /// 待通知 `UpdateUIElement` 的剩余重试次数，0 表示无待通知。
     updates_left: AtomicU32,
     /// 已失效，忽略宿主后续的 `Show` 调用。
@@ -62,20 +64,20 @@ impl CandidateList {
     }
 
     /// 按宿主的决定控制候选窗显隐；要求隐藏时通知 `Session` 不再显示外部候选窗。
-    fn set_shown(&self, is_shown: bool) -> Result<()> {
-        let was_shown = self.is_shown.swap(is_shown, Ordering::AcqRel);
-        if was_shown && !is_shown {
-            // 宿主改为自行绘制后，从下一次 `UpdateUIElement` 开始读取候选
-            self.updates_left.store(MAX_UPDATES, Ordering::Release);
-        }
+    fn set_allowed(&self, allowed: bool) -> Result<()> {
         if self.is_ending.load(Ordering::Acquire) {
             return Ok(());
+        }
+        let was_allowed = self.is_allowed.swap(allowed, Ordering::AcqRel);
+        if was_allowed && !allowed {
+            // 宿主改为自行绘制后，从下一次 `UpdateUIElement` 开始读取候选
+            self.updates_left.store(MAX_UPDATES, Ordering::Release);
         }
         self.state
             .session
             .try_lock()
             .map_err(|_| Error::from_hresult(boundary::E_PENDING))?
-            .hide_candidates(!is_shown);
+            .hide_candidates(!allowed);
         Ok(())
     }
 }
@@ -90,11 +92,14 @@ impl ITfUIElement_Impl for CandidateList_Impl {
     }
 
     fn Show(&self, show: BOOL) -> Result<()> {
-        boundary::guard(None, || self.set_shown(show.as_bool()))
+        boundary::guard(None, || self.set_allowed(show.as_bool()))
     }
 
     fn IsShown(&self) -> Result<BOOL> {
-        Ok(self.is_shown.load(Ordering::Acquire).into())
+        Ok((!self.is_ending.load(Ordering::Acquire)
+            && self.is_allowed.load(Ordering::Acquire)
+            && self.visible_until.load(Ordering::Acquire) > weasel_common::input::uptime_ms())
+        .into())
     }
 }
 
@@ -177,15 +182,19 @@ impl TextService {
         let _ = self.end_lists();
         let result = self.sync_candidates();
         let is_unsupported = matches!(result, Ok(Registered::Unsupported));
-        // `set_shown` 可能因 Session 正被占用而失败，每次同步时都按列表的实际状态补上
-        let is_shown = self
+        // `set_allowed` 可能因 Session 正被占用而失败，每次同步时都补上宿主的决定。
+        let list = self
             .lock(&self.registration)?
             .candidate_list
             .as_ref()
-            .map(|published| published.list.is_shown.load(Ordering::Acquire));
+            .map(|published| published.list.clone());
         let mut session = self.lock(&self.session)?;
+        session.watch_visibility(list.as_ref().map(|list| &list.visible_until));
         // 尚未通过 `BeginUIElement` 征得宿主同意时先隐藏，由 Server 把外置 preedit 改为写入文档
-        let is_allowed = is_shown.unwrap_or(is_unsupported || session.candidates().is_none());
+        let is_allowed = list.as_ref().map_or_else(
+            || is_unsupported || session.candidates().is_none(),
+            |list| list.is_allowed.load(Ordering::Acquire),
+        );
         session.hide_candidates(!is_allowed);
         result.map(|_| ())
     }
@@ -234,7 +243,8 @@ impl TextService {
         let list = ComObject::new(CandidateList {
             state: state.clone(),
             page: Mutex::new(page),
-            is_shown: AtomicBool::new(true),
+            is_allowed: AtomicBool::new(true),
+            visible_until: Arc::default(),
             updates_left: AtomicU32::new(0),
             is_ending: AtomicBool::new(false),
             _permit: permit,
@@ -242,9 +252,9 @@ impl TextService {
         });
         let element: ITfUIElement = list.to_interface::<ITfCandidateListUIElement>().cast()?;
         let generation = self.generation.load(Ordering::Acquire);
-        let mut is_shown = BOOL(1);
+        let mut allowed = BOOL(1);
         let mut id = 0;
-        let begun = unsafe { manager.BeginUIElement(&element, &mut is_shown, &mut id) };
+        let begun = unsafe { manager.BeginUIElement(&element, &mut allowed, &mut id) };
         if let Err(error) = begun.ok() {
             list.is_ending.store(true, Ordering::Release);
             // 递归调用时返回 `E_UNEXPECTED`，宿主仍支持 UIElement，稍后重试
@@ -283,7 +293,7 @@ impl TextService {
             self.end_list(published, &manager, generation);
             return Ok(Registered::Postponed);
         }
-        let _ = list.set_shown(is_shown.as_bool());
+        let _ = list.set_allowed(allowed.as_bool());
         self.update_list(id, &list)?;
         Ok(Registered::Asked)
     }

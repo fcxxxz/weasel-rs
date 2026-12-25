@@ -10,10 +10,11 @@ sys.path.pop(0)
 
 TEMPORAL = ipc.TEMPORAL | {
     "Spec", "NoExpiredEdit", "WholeGrant", "FinishOwnRange", "NeverTerminated",
-    "NeverDestroyedPending", "AsyncFIFO", "RejectedIntact", "NoSpin", "Routing",
+    "NeverDestroyedPending", "AsyncFIFO", "GrantOne", "RejectedIntact", "NoSpin", "Routing",
     "NoPhantom", "CallbackReturns", "NeverUnwritten", "NeverDeclinedCommit", "NeverRevoked",
     "InlineBatch", "CurrentLayout", "NeverDeferred", "NoEarlyStart", "UseTop", "NeverRevisited", "NeverRestart",
-    "ShownStabilizes",
+    "ShownStabilizes", "NeverNewFirst", "NeverShownByLayout", "NeverDeferredShow",
+    "NeverImmediate", "NeverHiddenByShow",
 }
 # TLC 报活性性质违反时不输出性质名，check.py 按此集合匹配通用报错（负向用例一次只测一条）
 LIVENESS = {"Stabilizes", "ShownStabilizes"}
@@ -53,7 +54,7 @@ def model(module, spec, **defaults):
 base = ipc.protocol.constants | dict(N=1, Kinds={"P"}, MaxCtx=2, HostFaults=True)
 host = model("TsfIpc", "HostSpec", **base)
 safety = ["Spec", *ipc.PROTOCOL, "NoExpiredEdit", "WholeGrant", "CountOnce", "FinishOwnRange", "EndOnce",
-          "ShownInVisit", "EditBound", "NoNestedWait", "AsyncFIFO", "NoGrantAfterDestroy",
+          "ShownInVisit", "EditBound", "NoNestedWait", "GrantOne", "NoGrantAfterDestroy",
           "RejectedIntact", "NoPhantom", "DeliveryMatches", "NoCommittedPreedit", "InlineBatch"]
 host("ipc/edit", *safety, N=2)
 host("ipc/select", *safety, N=2, Kinds={"P", "S"}, MaxCtx=1)
@@ -84,7 +85,7 @@ damaged("fault/ignore-shown", expect="ShownStabilizes", bug="IgnoreShown", Damag
 damaged("fault/keep-requested", expect="ShownStabilizes", bug="KeepRequested", Damage="edits")
 host("fault/inline", expect="NoCommittedPreedit", bug="KeepCommitted", N=2, MaxCtx=1)
 host("fault/delivery", expect="DeliveryMatches", bug="SkipDelivery")
-host("fault/fifo", expect="AsyncFIFO", bug="OutOfOrder", N=2)
+host("fault/drop-edits", expect="GrantOne", bug="DropOtherEdits", N=2)
 host("fault/destroy", expect="NoGrantAfterDestroy", bug="GrantDestroyed")
 host("fault/refuse", expect="RejectedIntact", bug="CancelPending")
 host("fault/composition", expect="NoPhantom", bug="NullComposition")
@@ -102,6 +103,7 @@ host("fault/repeat", expect="WholePress", bug="RepeatRestarts", N=2, Kinds={"D"}
 host("reach/stale", expect="NeverStale")
 host("reach/late-finish", expect="NeverFinishedLate", N=2)
 host("reach/sync-first", expect="NeverOvertaken")
+host("reach/new-first", expect="NeverNewFirst", N=2)
 host("reach/refuse", expect="NeverRefused")
 host("reach/terminate", expect="NeverTerminated")
 host("reach/decline", expect="NeverDeclined")
@@ -152,7 +154,8 @@ layout("reach/supersede", expect="NeverSuperseded", N=2, MaxCtx=1)
 
 # 5. TsfLifetime：激活、停用资源释放与 context 栈
 life = model("TsfLifetime", "Spec")
-life("lifetime/service", "Released", "NoRevokedGrant", "TopOnly", "ResourcesClosed", "NoEarlyStart", "UseTop")
+life("lifetime/service", "Released", "NoRevokedGrant", "TopOnly", "ResourcesClosed", "NoEarlyStart", "UseTop", "AsyncFIFO")
+life("fault/fifo", expect="AsyncFIFO", bug="OutOfOrder")
 life("fault/pop-grant", expect="UseTop", bug="StaleTop")
 life("reach/pop-grant", expect="NeverRevisited")
 life("fault/restart", expect="NoEarlyStart", bug="RestartEarly")
@@ -165,7 +168,10 @@ life("reach/resume", expect="NeverResumed")
 
 # 6. TsfUi：UILess 候选列表生命周期与异步布局发布
 ui = model("TsfUi", "Spec")
-ui("ui/list", "Paired", "Controlled", "HiddenUpdated", "CurrentLayout")
+ui("ui/list", "Paired", "Controlled", "ReportsVisibility", "HiddenUpdated", "CurrentLayout")
+ui("fault/is-shown", expect="ReportsVisibility", bug="ReportPermission")
+ui("fault/show-early", expect="ReportsVisibility", bug="ReportRequest")
+ui("fault/stale-report", expect="ReportsVisibility", bug="StaleReport")
 ui("fault/hide", expect="Controlled", bug="IgnoreHide")
 ui("fault/update-ui", expect="HiddenUpdated", bug="SkipUpdate")
 ui("fault/miss-change", expect="HiddenUpdated", bug="MissChange")
@@ -173,3 +179,8 @@ ui("fault/end-ui", expect="Paired", bug="SkipEnd")
 ui("fault/old-ui", expect="CurrentLayout", bug="OldUI")
 ui("reach/hidden", expect="NeverHidden")
 ui("reach/reused", expect="NeverReused")
+ui("reach/layout-show", expect="NeverShownByLayout")
+ui("reach/show-immediate", expect="NeverImmediate")
+ui("reach/show-hide", expect="NeverHiddenByShow")
+model("TsfUi", "PendingSpec")("reach/show-pending", expect="NeverShownByLayout")
+ui("reach/deferred-show", expect="NeverDeferredShow")

@@ -31,6 +31,7 @@ message ServerFrame {
     CandidateAction candidate_action = 5;
     Busy busy = 6;
     Snapshot snapshot = 7;
+    Visibility visibility = 8;
   }
 }
 
@@ -181,6 +182,14 @@ message Layout {
   Rect anchor = 2;
   // 响应 Update 或 Synced 中同名的模式提示定位请求。
   optional uint64 mode_indicator_id = 3;
+  // 仅非零时请求回报，旧 TIP 不接收新消息。
+  uint64 visibility_id = 4;
+}
+
+message Visibility {
+  uint64 visibility_id = 1;
+  // GetTickCount64 时间轴上的可见截止时间，0 表示隐藏。
+  uint64 visible_until_ms = 2;
 }
 
 // 屏幕坐标系下的矩形区域。

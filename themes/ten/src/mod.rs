@@ -568,6 +568,9 @@ impl Window {
 }
 
 impl ThemeBackend for Ten {
+    fn candidates_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.window.hwnd.get()).as_bool() }
+    }
     /// 更新候选栏；相同内容的锚点/布局更新只重新定位窗口。
     fn render(&mut self, snapshot: &CandidateView, events: &EventSink) -> Result<(), String> {
         self.window.render(snapshot, events)

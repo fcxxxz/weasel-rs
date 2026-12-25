@@ -325,24 +325,30 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             // GetScreenExt 的小矩形可能先于文本点移动。
             // 因此先校验并接受点状锚点，同一 composition 内暂时不匹配时保留已验证位置，
             // 避免候选框闪烁或者消失。
-            // 全零矩形表示文本不可见，不是位于原点的文本点（见 `TsfLayout!Bounds`）
-            let is_point = !clipped.as_bool()
-                && rect != RECT::default()
-                && rect.left == rect.right
-                && rect.top == rect.bottom;
-            let mut document_valid = false;
+            let is_point = rect == RECT::default()
+                || (!clipped.as_bool() && rect.left == rect.right && rect.top == rect.bottom);
+            let mut can_retain = false;
             let point_document = if is_point {
-                let document = unsafe { view.GetScreenExt() };
-                document_valid = document
-                    .as_ref()
-                    .is_ok_and(|area| area.right > area.left && area.bottom > area.top);
-                document.as_ref().is_ok_and(|area| {
-                    area.right > area.left
-                        && area.bottom > area.top
-                        && rect.left >= area.left
+                let document = unsafe { view.GetScreenExt() }
+                    .ok()
+                    .filter(|area| area.right > area.left && area.bottom > area.top);
+                can_retain = document.is_some() && rect != RECT::default();
+                document.is_some_and(|area| {
+                    let inside = rect.left >= area.left
                         && rect.left < area.right
                         && rect.top >= area.top
-                        && rect.top < area.bottom
+                        && rect.top < area.bottom;
+                    // 部分宿主始终返回全零矩形，原点在视图外时用视图左上角兜底。
+                    if !inside && rect == RECT::default() {
+                        rect = RECT {
+                            left: area.left,
+                            right: area.left,
+                            top: area.top,
+                            bottom: area.top,
+                        };
+                        return true;
+                    }
+                    inside
                 })
             } else {
                 false
@@ -382,7 +388,7 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                 }
                 if point_document && rect.bottom > rect.top {
                     layout.has_point_anchor = true;
-                } else if is_point && document_valid {
+                } else if can_retain {
                     // 保持现有位置而不是隐藏，防止闪烁。
                     retain = layout.has_point_anchor;
                 } else {
@@ -401,7 +407,7 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             self.session()?.send_layout(Layout {
                 applied_seq: applied.0,
                 anchor: is_valid.then(|| wire_rect(rect)),
-                mode_indicator_id: None,
+                ..Layout::default()
             });
             Ok(())
         })
@@ -475,11 +481,13 @@ impl LayoutProbe_Impl {
             return Ok(());
         }
         let is_valid = rect.right >= rect.left && rect.bottom > rect.top;
-        let session = self.session()?;
+        let mut session = self.session()?;
+        let applied_seq = session.shown_seq().0;
         session.send_layout(Layout {
-            applied_seq: session.shown_seq().0,
+            applied_seq,
             anchor: is_valid.then(|| wire_rect(rect)),
             mode_indicator_id: Some(indicator.request_id),
+            ..Layout::default()
         });
         Ok(())
     }

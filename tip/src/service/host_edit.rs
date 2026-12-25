@@ -1,7 +1,6 @@
 //! 处理宿主自身发起的文本或选区变更回调，必要时退出当前 composition。
 //!
-//! TSF 禁止在 `OnEndEdit` 回调期间发起新的写 edit session，因此这里只记录待收尾状态，
-//! 由更新窗口在回调返回后统一完成清理。
+//! 在 `OnEndEdit` 中请求修改必须使用异步 edit session。这里由更新窗口在回调返回后统一清理。
 use super::*;
 use crate::bindings::GUID_PROP_INPUTSCOPE;
 use composition::{Uncommitted, is_deleted_by_host, is_outside};

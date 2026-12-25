@@ -96,6 +96,9 @@ pub enum Operation {
 /// 同一回复交付。未设置错误字段表示桥接层未报告错误，不代表宿主已处理事件。
 #[derive(Default, Serialize, Deserialize)]
 pub struct Reply {
+    /// 由主题在操作完成后采样。
+    #[serde(default)]
+    pub candidates_visible: bool,
     /// 操作错误或 panic 的说明；正常完成时为 `None`。
     pub error: Option<String>,
     /// 本次操作后从后端收集的通知。
@@ -265,6 +268,7 @@ pub unsafe fn invoke(handle: *mut c_void, data: *const u8, len: usize) -> Buffer
             Operation::Health => instance.backend.check_health(),
         };
         reply.error = result.err();
+        reply.candidates_visible = instance.backend.candidates_visible();
         reply.notices = instance.backend.take_notices();
         if let Ok(mut queue) = instance.events.lock() {
             reply.events.extend(queue.drain(..));

@@ -65,6 +65,15 @@ pub(super) fn context(value: &m::ContextCommand) -> Result<(), RpcError> {
 
 /// 校验渲染交互动作是否为已定义且非未指定值。
 pub(super) fn interaction(value: &m::RendererEvent) -> Result<(), RpcError> {
+    if value.action() == m::RendererEventAction::Visibility {
+        if value.visibility_id == 0 || value.session_id == 0 {
+            return Err(invalid("missing visibility identity"));
+        }
+        return Ok(());
+    }
+    if value.visibility_id != 0 || value.visible_until_ms != 0 {
+        return Err(invalid("visibility data on renderer action"));
+    }
     if matches!(
         m::RendererEventAction::try_from(value.action),
         Err(_) | Ok(m::RendererEventAction::Unspecified)

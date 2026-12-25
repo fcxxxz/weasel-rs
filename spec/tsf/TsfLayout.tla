@@ -42,7 +42,7 @@ Bounds(s, result) ==
   IN CASE result = "both" -> p
        [] result \in Unconverted ->
             IF result = "first" /\ "HalfScaled" \in Bugs THEN <<p[1], p[2], r[3], r[4]>> ELSE r
-       [] OTHER -> <<>>
+       [] result = "noLayout" -> <<>>
 
 ----------------------------------------------------------------------------
 \* 状态演进、坐标取样与发布
@@ -64,11 +64,12 @@ LayoutChange ==
   /\ UNCHANGED <<all, version, probe>> /\ sent' = <<>>
 
 \* ITfContext::GetActiveView 返回当前活动视图；ITfContextView::GetTextExt 需要读权限 ec，
-\* 输出屏幕坐标 prc，在尚未完成布局时可返回 TS_E_NOLAYOUT，文本不可见时可返回全零矩形。
+\* 输出屏幕坐标 prc，尚未完成布局时可返回 TS_E_NOLAYOUT。
+\* 窗口最小化或文本不可见时返回 S_OK 和全零矩形。TSF 未规定此时的候选窗定位策略，模型不作约束。
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-getactiveview
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontextview-gettextext
 \* 在一次获准的只读会话内完整取样，并记录当时的状态快照与转换结果，供后续发布步骤独立核验。
-\* 取样结果涵盖双角点/单角点/均未转换（both/first/neither）、未布局（noLayout）、全零矩形（zero）与空 HWND（noWnd）。
+\* 取样结果涵盖双角点/单角点/均未转换（both/first/neither）、未布局（noLayout）与空 HWND（noWnd）。
 ReadRect(result) ==
   /\ Idle /\ shown # <<>> /\ probe = <<>>
   /\ probe' = <<[visit |-> ctx, seq |-> version, keys |-> shown, layout |-> screen, rev |-> Len(views)], result>>
@@ -87,7 +88,7 @@ Publish ==
   /\ UNCHANGED <<all, views, version>>
 
 LayoutNext == HostAction \/ LayoutChange \/ Publish
-              \/ \E r \in {"both", "first", "neither", "noLayout", "zero", "noWnd"} : ReadRect(r)
+              \/ \E r \in {"both", "first", "neither", "noLayout", "noWnd"} : ReadRect(r)
 LayoutSpec == LayoutInit /\ [][LayoutNext]_system
 
 ----------------------------------------------------------------------------

@@ -78,6 +78,33 @@ fn connect(hub: &Arc<Hub>, connection: Connection) -> Tip {
 }
 
 #[test]
+fn visibility_requires_the_current_layout_request() {
+    let hub = Arc::new(Hub::new(RendererPublisher::channel().0));
+    let connection = Connection::FIRST;
+    let (_slot, Admitted { mut frames, .. }) = admit(&hub, connection);
+    let session = connection.renderer_session();
+    for id in [0, 2] {
+        hub.receive(
+            connection,
+            FromTip::Layout(proto::Layout {
+                visibility_id: id,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        hub.visibility(session, 1, 100);
+        hub.visibility(session, 0, 100);
+        assert!(frames.try_recv().is_err());
+    }
+    for until in [100, 0] {
+        hub.visibility(session, 2, until);
+        assert!(
+            matches!(frames.try_recv().unwrap().body, Some(proto::server_frame::Body::Visibility(report)) if report.visible_until_ms == until)
+        );
+    }
+}
+
+#[test]
 fn a_refused_connection_is_closed_after_the_reply() {
     let hub = Arc::new(Hub::new(RendererPublisher::channel().0));
     let (_slot, Admitted { mut frames, .. }) = admit(&hub, Connection::FIRST);

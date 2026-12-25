@@ -2219,29 +2219,25 @@ fn the_code_moves_when_the_host_shows_or_hides_the_list() {
     desk.wait_for_text(0, "N");
 }
 
-/// 对应 `TsfLayout!Bounds`：全零矩形没有可用坐标，须清空先前由文本点得到的位置。
+/// 模拟 Renderer 停止续租，恢复后重新呈现同一列表。
 #[test]
-fn an_all_zero_rectangle_clears_the_position() {
+fn visibility_expires_without_renderer_reports() {
     let desk = Desk::new();
-    let store = desk.store();
-    let point = |x, y| RECT {
-        left: x,
-        top: y,
-        right: x,
-        bottom: y,
-    };
-    store.screen.set(RECT {
-        left: 0,
-        top: 0,
-        right: 100,
-        bottom: 100,
-    });
-    store.rect.set(Some(point(0, 5)));
+    let host = UiHost::attach(&desk.thread_mgr);
     desk.type_keys("n");
-    desk.wait_for("报告文本点", || desk.server.has_anchor());
-    store.rect.set(Some(point(0, 0)));
+    desk.wait_for("首次候选", || host.candidates() == ["N"]);
+    host.show(true);
+    desk.wait_for("首次呈现", || host.shown() == Some(true));
+    // 模拟 Server 只在收到 Layout 时回报，期间不泵宿主消息。
+    std::thread::sleep(Duration::from_millis(
+        weasel_common::input::CANDIDATE_LEASE_MS.into(),
+    ));
+    assert_eq!(host.shown(), Some(false));
+    assert!(desk.server.has_anchor());
     desk.type_keys("i");
-    desk.wait_for("清空位置", || !desk.server.has_anchor());
+    desk.wait_for("恢复呈现", || host.shown() == Some(true));
+    desk.press(SPACE);
+    desk.wait_for_text(0, "NI");
 }
 
 #[test]

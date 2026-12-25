@@ -48,9 +48,9 @@ Acquire ==
 
 \* ITfContext::RequestEditSession（phrSession、Remarks）
 \* 同步调用会将 DoEditSession 的返回值写入 phrSession。同一服务可嵌套发起请求，但只读会话中
-\* 不能请求写锁；在 OnEndEdit、OnLayoutChange、OnStatusChange 内同步请求读写会话均会失败。
+\* 不能请求写锁；在 OnEndEdit、OnLayoutChange、OnStatusChange 内同步请求 TF_ES_READWRITE 会失败。
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-requesteditsession#remarks
-\* ITfTextEditSink::OnEndEdit（Remarks）：在通知回调中修改文本必须使用异步请求（TF_ES_ASYNC）。
+\* ITfTextEditSink::OnEndEdit（Remarks）：在 OnEndEdit 中请求修改文本必须使用异步请求（TF_ES_ASYNC）。
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itftexteditsink-onendedit#remarks
 Push(k, resume) == n < Depth /\ stack' = Append([stack EXCEPT ![n].pc = resume], Frame(k))
 \* 持有本地锁期间触发同步嵌套只读重入（当前帧暂挂在 unlock，锁仍归外层持有）。

@@ -17,6 +17,7 @@ WeaselIpcTimed   带时钟的协议模型：验证各项超时上限，以及如
 | `HostText` | TIP ↔ 宿主应用：preedit 显示、文本提交与清理 | 核心协议假定 preedit 已成功显示；宿主拒绝编辑或异常终止时由本模块处理 |
 | `KeyPair` | TIP ↔ 宿主应用：按键按下（key down）与释放（key up）配对 | 核心协议决定按下事件是否透传给宿主，本模块据此决定对应释放事件的处理方式 |
 | `CandidateWindow` | TIP → Server → Renderer：候选窗的显示与隐藏 | 核心协议的 `Licensed` 状态决定当前会话是否拥有候选窗展示权 |
+| `Visibility` | Renderer → Server → TIP 的候选窗显隐回报 | 仅接受当前显示编号的回报，沿用候选窗租期，不分配输入 seq |
 | `Admission` | TIP ↔ Server：连接准入与满载时的闲置连接淘汰 | 核心协议假定连接已成功接入；会话被淘汰回收时等效于连接断开 |
 | `SharedEngine` | Server 内部：多 TIP 共享引擎调度与卡死检测 | 保证 `WeaselIpcTimed` 所依赖的服务端处理延迟上界 `SrvLat` |
 | `Handover` | Server 进程重启交接与用户词库所有权切换 | 对应核心协议中 `Crash` 动作所假设的新进程接管行为 |

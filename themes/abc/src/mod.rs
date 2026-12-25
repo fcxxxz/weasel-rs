@@ -658,6 +658,12 @@ impl Window {
 }
 
 impl ThemeBackend for Abc {
+    fn candidates_visible(&self) -> bool {
+        unsafe {
+            IsWindowVisible(self.candidates.hwnd.get()).as_bool()
+                || IsWindowVisible(self.input.hwnd.get()).as_bool()
+        }
+    }
     /// 在普通候选界面与独立模式提示窗之间切换；任一侧失败时隐藏整组界面。
     fn render(&mut self, snapshot: &CandidateView, events: &EventSink) -> Result<(), String> {
         let show_indicator = crate::presentation::is_mode_indicator_visible(snapshot)

@@ -1,5 +1,28 @@
 use super::*;
 
+#[test]
+fn visibility_round_trip() {
+    let report = m::RendererEvent {
+        action: m::RendererEventAction::Visibility.into(),
+        session_id: 1,
+        visibility_id: 2,
+        visible_until_ms: 100,
+        ..Default::default()
+    };
+    let envelope = m::Envelope {
+        request_id: protocol::EVENT_REQUEST_ID,
+        payload: Some(P::RendererEvent(report.clone())),
+    };
+    assert_eq!(unpack(pack(&envelope).unwrap()).unwrap(), envelope);
+    assert!(
+        interaction(&m::RendererEvent {
+            action: m::RendererEventAction::ItemInvoked.into(),
+            ..report
+        })
+        .is_err()
+    );
+}
+
 /// VERSION=1、空请求体的旧 RpcFrame fixture；验证旧 wire 格式不会被当前协议误收。
 const LEGACY_EMPTY_REQUEST: &[u8] = &[8, 1, 18, 0];
 

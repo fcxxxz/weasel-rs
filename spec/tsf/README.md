@@ -1,17 +1,17 @@
 # TSF 交互规约
 
-本目录包含 Windows TSF 交互边界及其与 v2 输入协议（`spec/ipc-v2/`）衔接的 TLA+ 形式化规约与模型检查套件。TSF / Win32 API 的条文链接标在对应动作旁；独立的产品策略由 Rust 性质测试验证。
+本目录用 TLA+ 检查 TIP 与 Windows TSF 及 v2 输入协议（`spec/ipc-v2/`）的交互。TSF / Win32 API 的文档链接标在对应动作旁。
 
 ## 模块概览
 
-| 模块 | 基础规约 | 检查内容 |
+| 模块 | TSF 接口约定 | 小狼毫实现的验证目标 |
 |---|---|---|
-| [TsfIpc](TsfIpc.tla) | `WeaselIpc` | 衔接 `WeaselIpc` 与 TSF 编辑会话：区分同步拒绝、异步 FIFO 排队、获锁执行与建立 composition；验证失焦后的过期 edit cookie 不得执行写入或修改状态，销毁前未获锁的请求不得执行，遗留 composition 的延迟清理不干扰当前上下文，且整体投影满足 `WeaselIpc!Spec` 及其对 `InputMethod` 的精化；另验证单次暂态损坏后的自稳定。 |
-| [TsfCallbacks](TsfCallbacks.tla) | 独立模块 | 单个 Text Service 的同步重入调用栈：检查只读会话与通知回调内禁止同步升级写锁、`OnEndEdit` 内的修改请求必须采用异步方式（即使同步申请被拒也算违反）、本地状态锁的非阻塞重入以及按键同步等待预算；开启 TLC 死锁检测，并通过 `NoSpin` 验证调用栈非空时每步严格减少剩余工作量。 |
-| [TsfKeys](TsfKeys.tla) | `KeyPair` | 对成功送达的单键消息建模 `TestKeyDown`/`KeyDown` 与 `TestKeyUp`/`KeyUp` 两阶段路由：检查按正式回调结果透传、每条按下消息恰好派发一次，以及自动重复（auto-repeat）与释放配对在 `KeyPair` 上的投影。引擎侧的 modifier 配对由 `WeaselIpc` 负责检查。 |
-| [TsfLayout](TsfLayout.tla) | `TsfIpc` | 候选窗锚点矩形的取样与发布：允许取样与发送之间交错发生焦点切换、composition 更新/取消或 `OnLayoutChange` 通知；检查发布的矩形同时匹配当前 context、内容版本和屏幕布局，且两个角点属于同一坐标系。 |
-| [TsfLifetime](TsfLifetime.tla) | 独立模块 | 服务的激活、初始化回滚、停用与 context 栈管理：验证 `Deactivate` 返回前释放全部 `ptim` 引用、延迟清理期间禁止重新激活、停用前未获锁的请求在重新激活后不再执行，以及单文档两层 context 栈变更后对栈顶绑定和过期回调的约束。 |
-| [TsfUi](TsfUi.tla) | 独立模块 | 支持 UILess 的候选列表生命周期：验证先 `BeginUIElement` 再显示、接受 `Show` 可见性切换、保留隐藏列表时通知首次及后续 `UpdateUIElement`、`EndUIElement` 按注册身份配对，以及异步布局采样过期或处于隐藏态时不触发自有 UI 显示。 |
+| [TsfIpc](TsfIpc.tla) | 同步请求可能失败，异步请求等待授锁。context 销毁前未获锁的请求不再执行。宿主拒绝 `StartComposition` 时可返回 `S_OK` 和空指针。 | 检查旧 visit 的写请求、遗留 composition 清理、整批交付、对 `WeaselIpc` 和 `InputMethod` 的精化及自稳定。 |
+| [TsfCallbacks](TsfCallbacks.tla) | 只读会话内不可升级写锁。处理 `OnEndEdit`、`OnLayoutChange`、`OnStatusChange` 时同步读写请求会失败。需要在 `OnEndEdit` 中请求修改时必须异步。 | 检查本地锁的非阻塞重入、按键等待预算、死锁与 `NoSpin`。 |
+| [TsfKeys](TsfKeys.tla) | 预检决定是否继续调用 `KeyDown` 或 `KeyUp`，正式回调的结果决定是否透传。 | 检查每条按下消息只派发一次，以及 auto-repeat 和释放事件在 `KeyPair` 上的配对。 |
+| [TsfLayout](TsfLayout.tla) | `GetTextExt` 返回屏幕坐标。文本不可见时返回 `S_OK` 和全零矩形。布局未完成时可返回 `TS_E_NOLAYOUT`。 | 在 `TsfIpc` 上检查锚点与当前 visit、内容版本和布局匹配，两个角点使用同一坐标系。全零矩形的兼容策略只在 Rust 中测试。 |
+| [TsfLifetime](TsfLifetime.tla) | context 栈最多两层，仅与栈顶交互。同一 context 的异步请求按接收顺序执行。`Deactivate` 返回前释放所有 `ptim` 引用，停用前未获锁的请求不再执行。 | 检查初始化回滚、延迟清理期间禁止重启、栈顶变化后丢弃旧 visit 的请求。 |
+| [TsfUi](TsfUi.tla) | 显示前调用 `BeginUIElement`。遵循 `pbShow` 和 `Show`，保留隐藏列表时发送更新，结束时调用 `EndUIElement`。 | 检查过期的异步布局不会触发显示。获准显示时仍可推迟显示。 |
 
 ## 建模边界与约定
 

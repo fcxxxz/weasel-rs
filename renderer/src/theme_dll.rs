@@ -129,6 +129,7 @@ impl ThemeFactory for Factory {
                 api: self.api,
                 handle: std::ptr::null_mut(),
                 events: None,
+                candidates_visible: false,
                 notices: Vec::new(),
                 failure: None,
             };
@@ -158,6 +159,7 @@ struct Backend {
     handle: *mut c_void,
     /// 当前内容代号及其事件接收端，用于过滤插件返回的过期动作。
     events: Option<(u64, EventSink)>,
+    candidates_visible: bool,
     /// 等待渲染器统一排出的插件通知。
     notices: Vec<ThemeNotice>,
     /// 隐藏阶段遇到错误后缓存的故障，阻止后续插件调用。
@@ -182,6 +184,7 @@ impl Backend {
             (self.api.invoke)(self.handle, bytes.as_ptr(), bytes.len())
         })?;
         self.notices.extend(reply.notices);
+        self.candidates_visible = reply.candidates_visible;
         if let Some(error) = reply.error {
             return Err(error);
         }
@@ -197,6 +200,9 @@ impl Backend {
 }
 
 impl ThemeBackend for Backend {
+    fn candidates_visible(&self) -> bool {
+        self.candidates_visible
+    }
     /// 取出当前累积的通知，避免重复报告。
     fn take_notices(&mut self) -> Vec<ThemeNotice> {
         std::mem::take(&mut self.notices)

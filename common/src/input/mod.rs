@@ -20,6 +20,14 @@ pub mod proto {
 /// 当前实现的 v2 输入协议版本号。
 pub const VERSION: u32 = 2;
 
+/// 候选窗及其显隐回报共用的租期。
+pub const CANDIDATE_LEASE_MS: u32 = 3000;
+
+/// 各进程共用的启动后毫秒数，消息排队不延长租约。
+pub fn uptime_ms() -> u64 {
+    unsafe { crate::bindings::GetTickCount64() }
+}
+
 pub type ToServer = core::ToServer<SessionId, Action, Mode>;
 pub type ToTip = core::ToTip<SessionId, Output, Composition, Mode>;
 pub type Snapshot = core::Snapshot<SessionId, Composition, Mode>;

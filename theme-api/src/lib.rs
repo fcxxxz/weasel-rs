@@ -287,6 +287,10 @@ pub trait ThemeBackend {
     /// 返回错误表示本次渲染未成功，错误文本会交给宿主；即使失败，运行时仍会
     /// 随后收集通知。实现应处理快照中的隐藏、活动状态及可用几何信息。
     fn render(&mut self, snapshot: &CandidateView, events: &EventSink) -> Result<(), String>;
+    /// 当前候选窗是否可见。无窗口的主题默认返回 false。
+    fn candidates_visible(&self) -> bool {
+        false
+    }
     /// 隐藏主题 UI。
     ///
     /// 此操作没有结果值；主题应同步完成其隐藏状态更新。桥接层还会清除尚未交付

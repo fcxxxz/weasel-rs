@@ -431,6 +431,57 @@ proptest! {
         desk.check_store()?;
     }
 
+    /// 全零矩形的兼容策略。视图移过原点时同时检查上报位置和宿主读到的显隐。
+    #[test]
+    fn origin_anchor(
+        width in 2..2000i32,
+        height in 2..2000i32,
+        x in 0..1000i32,
+        y in 0..1000i32,
+        outside in 0..4u8,
+        clipped in any::<bool>(),
+    ) {
+        let desk = Desk::new();
+        let host = UiHost::attach(&desk.thread_mgr);
+        let store = desk.store();
+        store.clipped.set(clipped);
+        store.rect.set(Some(RECT::default()));
+        store.screen.set(RECT::default());
+        desk.type_keys("n");
+        desk.wait_for("首次候选", || host.candidates() == ["N"]);
+        host.show(true);
+        prop_assert_eq!(host.shown(), Some(false), "ReportsVisibility");
+
+        let view = RECT { left: -x, top: -y, right: width, bottom: height };
+        let moved = match outside {
+            0 => RECT { left: 1, ..view },
+            1 => RECT { top: 1, ..view },
+            2 => RECT { left: -width, right: 0, ..view },
+            _ => RECT { top: -height, bottom: 0, ..view },
+        };
+        let corner = RECT { left: 0, top: 0, ..view };
+        for (area, expected) in [
+            (view, Some((0, 0))),
+            (moved, Some((moved.left, moved.top))),
+            (corner, Some((0, 0))),
+            (RECT::default(), None),
+        ] {
+            let visible = expected.is_some();
+            store.screen.set(area);
+            *store.on_rect.borrow_mut() = Some(Box::new(|| {}));
+            desk.type_keys("i");
+            desk.wait_for("重新采样", || store.on_rect.borrow().is_none());
+            if visible {
+                desk.wait_for("Renderer 确认", || host.shown() == Some(true));
+            }
+            prop_assert_eq!(host.shown(), Some(visible), "ReportsVisibility");
+            desk.wait_for("同步候选位置", || desk.server.anchor() == expected);
+        }
+        desk.press(SPACE);
+        desk.wait_for_text(0, "NIIII");
+        desk.check_store()?;
+    }
+
     /// 对应 `TsfLayout!CurrentAnchor` 与 `SendFresh`：`GetTextExt` 取样期间同视图发生重入滚动时，必须丢弃旧坐标并发布最新位置。
     #[test]
     fn current_anchor(top in 1..=2000i32, scrolls in 1..4usize) {
@@ -518,12 +569,23 @@ proptest! {
         prop_assert_eq!(host.shown(), Some(false));
         desk.wait_for("开始组字", || desk.is_composing());
         prop_assert_eq!(desk.store().composition.active.get(), Some(()));
+        // 有锚点的无窗口主题仍应报告隐藏，切换主题后允许恢复。
+        host.show(true);
+        desk.wait_for("首次呈现", || host.shown() == Some(true));
+        for no_window in [true, false] {
+            desk.server.set_no_window(no_window);
+            let sink: ITfTextLayoutSink = desk.service.to_interface();
+            let context = &desk.documents[0].context;
+            unsafe { sink.OnLayoutChange(context, TF_LC_CHANGE, &context.GetActiveView()?) }.ok()?;
+            desk.wait_for("ReportsVisibility", || host.shown() == Some(!no_window));
+            prop_assert!(desk.server.has_anchor());
+        }
         for show in shows {
             host.show(show);
-            prop_assert_eq!(host.shown(), Some(show), "Controlled");
-            desk.wait_for("同步锚点", || desk.server.has_anchor() == show);
+            desk.wait_for("同步锚点", || desk.server.has_anchor() == show && host.shown() == Some(show));
         }
         host.show(false);
+        prop_assert_eq!(host.shown(), Some(false), "ReportsVisibility");
         let mut text = String::from("n");
         for letter in letters.chars() {
             let before = host.updates();
@@ -680,15 +742,18 @@ proptest! {
         desk.wait_for("旧列表", || host.candidates() == ["N"]);
         let old = host.list().unwrap();
         host.show(shows_old);
+        desk.wait_for("旧列表同步锚点", || desk.server.has_anchor() == shows_old && host.shown() == Some(shows_old));
+        prop_assert_eq!(host.shown(), Some(shows_old));
         desk.finish(finish)?;
         desk.wait_for("撤回旧列表", || host.lifecycle().active.get().is_none());
+        prop_assert!(!unsafe { old.IsShown()? }.as_bool(), "stale UIElement");
         if matches!(finish, Finish::Deactivate) {
             desk.reactivate()?;
         }
         desk.type_keys("k");
         desk.wait_for("新列表", || host.candidates() == ["K"]);
         host.show(shows_new);
-        desk.wait_for("同步锚点", || desk.server.has_anchor() == shows_new);
+        desk.wait_for("同步锚点", || desk.server.has_anchor() == shows_new && host.shown() == Some(shows_new));
         for call in calls {
             unsafe {
                 match call {
@@ -698,6 +763,7 @@ proptest! {
                     _ => drop(old.GetString(0)?),
                 }
             }
+            prop_assert!(!unsafe { old.IsShown()? }.as_bool(), "stale UIElement");
             // 先不泵消息：后续同步会按新列表的状态改正，从而掩盖短暂的错误
             let hides = desk.service.session.try_lock().unwrap().hides_candidates();
             prop_assert_eq!(hides, !shows_new);

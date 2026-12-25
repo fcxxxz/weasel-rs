@@ -72,13 +72,13 @@ Queue ==
   /\ phase = "active" /\ selected # 0
   /\ pending' = pending \cup {[service |-> activation, origin |-> visit, level |-> depth]}
   /\ UNCHANGED <<phase, activation, owned, granted, visit, depth, selected>>
-\* ITfContext::RequestEditSession（Remarks）：此处只考虑异步请求，按当前栈顶内的排队顺序回调；
-\* 若回调时栈顶已发生变更（r.origin # visit），则忽略授予的过期权限。
+\* ITfContext::RequestEditSession（Remarks）：同一 context 的异步请求按接收顺序回调。
+\* TIP 在栈顶已发生变更（r.origin # visit）时忽略旧请求。
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-requesteditsession#remarks
 TopRequests == {r \in pending : r.level = depth}
 Grant ==
   /\ phase = "active" /\ \E r \in TopRequests :
-       /\ \A other \in TopRequests : r.origin <= other.origin
+       /\ "OutOfOrder" \in Bugs \/ (\A other \in TopRequests : r.origin <= other.origin)
        /\ pending' = pending \ {r}
        /\ granted' = IF r.origin = visit \/ "StaleTop" \in Bugs THEN r.service ELSE 0
   /\ UNCHANGED <<phase, activation, owned, visit, depth, selected>>
@@ -106,6 +106,9 @@ Spec == Init /\ [][Next]_vars
 Released == phase \in {"closing","off"} => "ptim" \notin owned
 \* 所有待办请求只能存在于 active 阶段且归属当前激活代次。
 NoRevokedGrant == \A r \in pending : phase = "active" /\ r.service = activation
+\* 同一 context 每个 visit 至多排一个请求。获锁时不能越过该 context 中更早的请求。
+AsyncFIFO == [][Grant => \A r \in pending \ pending' :
+                 \A other \in pending' : other.level = r.level => r.origin < other.origin]_vars
 \* 每次 Grant 只能针对当前栈顶层；即使收到旧请求的回调，也不得用于写入已变更的栈顶。
 UseTop == [][Grant => \A r \in pending \ pending' :
              /\ r.level = depth

@@ -51,6 +51,7 @@ pub fn synthetic_snapshot() -> RenderSnapshot {
         .collect();
     RenderSnapshot {
         lease_ms: 0,
+        visibility_id: 0,
         preedit: None,
         active: true,
         ascii_mode: Some(false),

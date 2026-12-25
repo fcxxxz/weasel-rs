@@ -320,9 +320,7 @@ impl ContextState {
 impl TextService {
     /// 将密码字段探测投递到 TIP 消息窗口。
     ///
-    /// `TF_ES_ASYNCDONTCARE` 仍允许 TSF 当场执行编辑会话，因此不能直接从
-    /// `OnPushContext`、`OnSetFocus` 或 `OnEndEdit` 等宿主回调中调用
-    /// `RequestEditSession`。先经过窗口消息队列，保证读取应用属性时原回调已经返回。
+    /// `TF_ES_ASYNCDONTCARE` 允许 TSF 当场执行编辑会话，先投递消息以避免在宿主回调中重入探测。
     pub(super) fn queue_secure_field_probe(&self, state: &Arc<ContextState>) -> Result<()> {
         if !self.activated.load(Ordering::Acquire) || !state.alive.load(Ordering::Acquire) {
             return Ok(());

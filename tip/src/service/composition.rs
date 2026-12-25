@@ -377,7 +377,7 @@ impl TextService {
     /// 退出 `state` 的输入状态，并将残留的 composition 放入待收尾队列。
     ///
     /// 若重入导致焦点已切换，不做任何事。
-    /// 实际的结束操作延迟到 [`Self::finish_leftovers`] 执行，因为部分调用方（如 `OnEndEdit`）无权直接请求新的 edit session。
+    /// 延迟到 [`Self::finish_leftovers`] 执行，避免在 `OnEndEdit` 内同步请求写锁。
     pub(super) fn leave(&self, visit: &Visit, uncommitted: Uncommitted) -> Result<()> {
         let state = &visit.state;
         // 停用和移除 context 时也要退出，因此不要求 context 仍存活

@@ -3,10 +3,9 @@
 (* TSF 两阶段按键事件路由模型（TestKeyDown/KeyDown、TestKeyUp/KeyUp），    *)
 (* 验证成功送达的单键消息在 KeyPair 上的投影。                             *)
 (*                                                                         *)
-(* 重点检查：预检返回 pfEaten = TRUE 后，正式回调仍可改为放行给宿主；每条  *)
-(* 按下消息恰好派发一次；同一次按住期间（含 auto-repeat）只要向宿主透传过  *)
-(* 任意一次按下，释放时就必须放行，防止宿主卡键或收到孤立释放。引擎侧的    *)
-(* modifier 配对由 WeaselIpc 负责验证。                                    *)
+(* TSF 路由按正式回调的 pfEaten 决定是否放行。                             *)
+(* TIP 验证每条按下消息恰好派发一次。释放时是否放行由 KeyPair 决定，       *)
+(* 引擎侧的 modifier 配对由 WeaselIpc 负责验证。                           *)
 (***************************************************************************)
 EXTENDS KeyPair
 VARIABLES

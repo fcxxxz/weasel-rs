@@ -338,6 +338,26 @@ impl Hub {
         Some(link)
     }
 
+    /// 显隐回报不占用按键序号。队列满时丢弃，等待续租重发。
+    pub fn visibility(&self, session: u64, id: u64, until: u64) {
+        let Some(connection) = Connection::from_renderer_session(session) else {
+            return;
+        };
+        if let Some(link) = self.lock().links.get_mut(&connection)
+            && id != 0
+            && link.layout.is_some_and(|layout| layout.visibility_id == id)
+            && let Ok(slot) = link.outgoing.try_reserve()
+        {
+            link.unsent += 1;
+            slot.send(ServerFrame {
+                body: Some(Body::Visibility(proto::Visibility {
+                    visibility_id: id,
+                    visible_until_ms: until,
+                })),
+            });
+        }
+    }
+
     /// 将来自 Renderer 候选窗的交互事件转发给对应的 TIP；若该事件不属于 v2 会话则返回 `false`。
     pub fn click(&self, event: &RendererEvent) -> bool {
         let Some(connection) = Connection::from_renderer_session(event.session_id) else {
@@ -349,7 +369,7 @@ impl Hub {
             RendererEventAction::NavigateNext => Click::PageNext(true),
             RendererEventAction::Dismiss => Click::Dismiss(true),
             RendererEventAction::OpenEmojiPanel => Click::OpenEmojiPanel(true),
-            RendererEventAction::Unspecified => return true,
+            RendererEventAction::Unspecified | RendererEventAction::Visibility => return true,
         };
         self.send(
             connection,

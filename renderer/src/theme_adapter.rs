@@ -98,6 +98,7 @@ pub fn events(
                 revision,
                 action: action as i32,
                 item_index,
+                ..Default::default()
             },
         ));
     })

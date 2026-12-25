@@ -6,7 +6,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -155,6 +155,10 @@ pub(crate) struct Session {
     candidates: CandidatePage,
     /// 宿主是否要求隐藏外部候选窗（自行绘制）；为 `true` 时不上报候选窗锚点。
     hides_candidates: bool,
+    /// 同一候选列表重新显示时也分配新编号，避免采信隐藏前的回报。
+    visibility_id: u64,
+    awaiting_visibility: bool,
+    visible_until: Option<Arc<AtomicU64>>,
     /// 最近一次写入宿主的编辑结果对应的输入序号 `seq`。
     written: Seq,
     /// 宿主当前显示的 preedit 可由 Renderer 显示时，记录它是否已改为写入文档。
@@ -179,6 +183,9 @@ impl Session {
             mode_request: None,
             candidates: CandidatePage::default(),
             hides_candidates: false,
+            visibility_id: 0,
+            awaiting_visibility: false,
+            visible_until: None,
             written: Seq::default(),
             is_inline: None,
         }
@@ -347,6 +354,16 @@ impl Session {
                 candidates: snapshot.candidates,
             }),
             FromServer::Busy => ToTip::Busy,
+            FromServer::Visibility(report) => {
+                if self.awaiting_visibility
+                    && report.visibility_id == self.visibility_id
+                    && let Some(until) = &self.visible_until
+                {
+                    let limit = input::uptime_ms().saturating_add(input::CANDIDATE_LEASE_MS.into());
+                    until.store(report.visible_until_ms.min(limit), Ordering::Release);
+                }
+                return None;
+            }
             FromServer::Candidate(action) => {
                 let candidates = Seq(action.candidates_seq);
                 self.keyboard
@@ -431,6 +448,7 @@ impl Session {
     }
 
     fn disconnected(&mut self) {
+        self.clear_visibility();
         self.policy = Policy::default();
         self.keyboard.disconnected();
     }
@@ -465,10 +483,38 @@ impl Session {
         }
     }
 
-    pub fn send_layout(&self, mut layout: Layout) {
-        if self.hides_candidates && layout.mode_indicator_id.is_none() {
-            // 清空锚点后，Server 不会让 Renderer 显示候选窗
-            layout.anchor = None;
+    pub fn watch_visibility(&mut self, next: Option<&Arc<AtomicU64>>) {
+        if self.visible_until.as_ref().map(Arc::as_ptr) != next.map(Arc::as_ptr) {
+            self.clear_visibility();
+            self.visible_until = next.cloned();
+        }
+    }
+
+    fn clear_visibility(&mut self) {
+        self.awaiting_visibility = false;
+        if let Some(until) = &self.visible_until {
+            until.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn send_layout(&mut self, mut layout: Layout) {
+        if layout.mode_indicator_id.is_none() {
+            if self.hides_candidates {
+                layout.anchor = None;
+            }
+            if self.focused
+                && self.link.is_open()
+                && layout.anchor.is_some()
+                && self.visible_until.is_some()
+            {
+                if !self.awaiting_visibility {
+                    self.visibility_id = self.visibility_id.wrapping_add(1).max(1);
+                    self.awaiting_visibility = true;
+                }
+                layout.visibility_id = self.visibility_id;
+            } else {
+                self.clear_visibility();
+            }
         }
         self.link.send_layout(layout);
     }
@@ -602,6 +648,9 @@ impl Session {
     }
 
     fn report_focus(&mut self, focused: bool) {
+        if !focused {
+            self.clear_visibility();
+        }
         self.focused = focused;
         // 即使没有需要取消的 composition，也要发送 Sync 让 Server 及时感知焦点变化
         self.keyboard.sync();
@@ -667,6 +716,7 @@ impl Session {
 
     /// 离开当前输入上下文并清理待办请求，返回收尾时需写入宿主的文本；仅 `ended_by_host` 为 `true` 时保留排队待提交的文本。
     pub fn leave(&mut self, ended_by_host: bool) -> Option<String> {
+        self.clear_visibility();
         self.requests = Requests::default();
         self.pending_replay = None;
         self.is_inline = None;
@@ -696,6 +746,29 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        #[test]
+        fn current_and_fresh_report(id in 2..u64::MAX, delay in 1..3000u64) {
+            let mut session = Session::new(None);
+            let until = Arc::new(AtomicU64::new(0));
+            session.watch_visibility(Some(&until));
+            session.visibility_id = id;
+            session.awaiting_visibility = true;
+            let now = input::uptime_ms();
+            let report = |visibility_id, visible_until_ms| FromServer::Visibility(
+                input::proto::Visibility {visibility_id, visible_until_ms});
+            session.accept(report(id-1, now + delay));
+            proptest::prop_assert_eq!(until.load(Ordering::Acquire), 0, "CurrentReport");
+            session.accept(report(id, now));
+            proptest::prop_assert!(until.load(Ordering::Acquire) <= now, "FreshReport");
+            session.accept(report(id, now + delay));
+            proptest::prop_assert_eq!(until.load(Ordering::Acquire), now + delay);
+            session.disconnected();
+            session.accept(report(id, now + delay));
+            proptest::prop_assert_eq!(until.load(Ordering::Acquire), 0, "CurrentReport");
+        }
+    }
 
     #[test]
     fn cursor_is_moved_to_a_character_boundary() {

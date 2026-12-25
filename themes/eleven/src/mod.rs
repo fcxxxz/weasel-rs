@@ -290,6 +290,9 @@ unsafe fn create_initialized(
 }
 
 impl ThemeBackend for UiState {
+    fn candidates_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.window).as_bool() }
+    }
     fn take_notices(&mut self) -> Vec<crate::theme_api::ThemeNotice> {
         self.theme.take_notices()
     }

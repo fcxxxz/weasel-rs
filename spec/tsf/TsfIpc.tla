@@ -3,7 +3,7 @@
 (* TSF 编辑会话与 v2 输入协议（WeaselIpc）的对接模型。                     *)
 (*                                                                         *)
 (* 在 WeaselIpc 基础上补充 TSF 宿主侧行为：同步与异步 RequestEditSession、 *)
-(* 同步请求被拒、StartComposition 返回空指针、失焦后的过期 edit cookie、   *)
+(* 同步请求被拒、StartComposition 返回空指针、失焦后才获锁的旧请求、       *)
 (* context 销毁以及失焦遗留 composition 范围的延迟清理。                   *)
 (*                                                                         *)
 (* ctx 为 WeaselIpc 中的逻辑输入上下文编号（每次失焦递增）：               *)
@@ -27,7 +27,7 @@ VARIABLES
 
 Session(c, job) == [visit |-> c, job |-> job]
 NoLock == Session(0, "none")
-cookie == grant.visit   \* 当前持有写锁的上下文编号；0 表示未处于写会话中
+cookie == grant.visit   \* 写请求所属的逻辑 visit（非 TfEditCookie 的值）；0 表示未处于写会话中
 ipc == <<vars, hist>>
 tsf == <<edits, grant, destroyed, refusal, shown, delivered, leftovers, finishing>>
 all == <<ipc, tsf>>
@@ -39,9 +39,11 @@ HostInit == Init /\ edits = <<>> /\ grant = NoLock /\ shown = <<>> /\ delivered 
 
 \* ITfContext::RequestEditSession（dwFlags、phrSession、Remarks）
 \* TF_ES_ASYNCDONTCARE 允许当场同步执行或排队异步执行；TF_ES_SYNC 在无法立即获锁时直接失败。
-\* 排队的异步请求按接收顺序（FIFO）执行，同步请求可插队先执行。请求返回值与会话结果相互独立。
+\* 同一 context 的异步请求按接收顺序执行，同步请求可先执行。S_OK 时再检查 phrSession。
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-requesteditsession
-\* 对接时合并同一上下文的写请求（队列去重），真正进入 DoEditSession 时再读取最新输出。
+\* 本模型只跟踪 visit，不区分底层 ITfContext。每个 visit 至多排一个写请求，穷举跨 visit 的授锁顺序。
+\* 多个 visit 可能复用同一 ITfContext，此时实际顺序还受 TsfLifetime!AsyncFIFO 约束。
+\* https://learn.microsoft.com/en-us/windows/win32/tsf/edit-sessions
 WantsWrite == TextRun(outq[ctx]) > 0
               \/ (outq[ctx] = <<>> /\ shown # preedit /\ "IgnoreShown" \notin Bugs)
 Idle == ~waiting /\ cookie = 0
@@ -60,14 +62,13 @@ RefuseEdit ==
 
 \* ITfEditSession::DoEditSession：ec 标识本次编辑会话的权限。
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfeditsession-doeditsession
-\* 可为当前上下文同步授锁，或按 FIFO 从 edits 队首取出一个已排队的异步请求授锁。
+\* 可为当前 visit 同步授锁，或取出一个排队的异步请求。
 BeginEdit ==
   /\ Idle /\ refusal' = "none"
   /\ \/ /\ WantsWrite /\ ~RequestStuck /\ grant' = Session(ctx, "write") /\ UNCHANGED edits
-     \/ /\ edits # <<>>
-        /\ IF "OutOfOrder" \in Bugs
-           THEN grant' = Session(edits[Len(edits)], "write") /\ edits' = SubSeq(edits, 1, Len(edits) - 1)
-           ELSE grant' = Session(Head(edits), "write") /\ edits' = Tail(edits)
+     \/ \E c \in Range(edits) :
+          /\ grant' = Session(c, "write")
+          /\ edits' = IF "DropOtherEdits" \in Bugs THEN <<>> ELSE SelectSeq(edits, LAMBDA v : v # c)
   /\ UNCHANGED <<ipc, destroyed, shown, delivered, leftovers, finishing>>
 
 \* 从输出队列队首逐项收集连续文本，遇到待重放按键即停止。此处独立计算文档变更与剩余队列，
@@ -109,7 +110,7 @@ DeclineComposition ==
   /\ shown' = IF "NullComposition" \in Bugs THEN preedit ELSE <<>>
   /\ UNCHANGED <<ipc, edits, destroyed, delivered, leftovers, finishing>>
 
-\* 结束写会话并释放写锁：仅当锁仍归属当前上下文时才写入，过期 cookie 直接放弃。
+\* TIP 仅在写请求仍属于当前 visit 时使用获授的写锁。
 EndEdit ==
   /\ grant.job = "write" /\ grant' = NoLock
   /\ IF cookie = ctx \/ "StaleCookie" \in Bugs
@@ -120,22 +121,21 @@ EndEdit ==
 ----------------------------------------------------------------------------
 \* 焦点切换、composition 终止、context 销毁与遗留范围清理
 
-\* ITfThreadMgrEventSink::OnSetFocus 的 pdimFocus 和 pdimPrevFocus 均可为空。
+\* ITfThreadMgrEventSink::OnSetFocus 的 pdimFocus 为空表示没有文档接收焦点，pdimPrevFocus 为空表示此前没有文档持有焦点。
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfthreadmgreventsink-onsetfocus
 \* Blur 在 doc 中保留的 raw 属于协议层逻辑结果；未在聚焦期间实际写入的内容不计入 delivered。
 \* 若失焦时仍存在已建立的 composition（shown 非空），将旧上下文记入 leftovers 等待后续清理。
-\* pdimFocus 为空不等于失焦：shown 非空时宿主可能随即把焦点还给同一个 context（如 Excel 进入单元格编辑），
-\* 实现可以限时等待。期间没有状态变化，按 stuttering 处理，焦点转到别处或超时才对应 Focus。
+\* Focus 表示 TIP 结束本次逻辑 visit。未结束 visit 的短暂失焦不改变本模型的状态。
 Focus ==
   /\ Idle /\ Blur /\ History /\ shown' = <<>>
   /\ leftovers' = IF shown = <<>> THEN leftovers ELSE leftovers \cup {ctx}
   /\ UNCHANGED <<edits, grant, destroyed, refusal, delivered, finishing>>
 
-\* ITfContextOwnerCompositionServices::TerminateComposition 需要同步写锁。
+\* 实现 text store 的 context owner 调用 TerminateComposition 前须能授予同步写锁。
 \* ITfCompositionSink::OnCompositionTerminated 通过 ecWrite 与 pComposition 传递权限及被终止对象。
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontextownercompositionservices-terminatecomposition#remarks
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcompositionsink-oncompositionterminated
-\* 宿主已直接终止 composition，因此不计入 leftovers。
+\* TSF 不要求 TIP 在此回调中执行特定操作。此处只投影到 WeaselIpc 的 Blur，不计入 leftovers。
 Terminate ==
   /\ Idle /\ shown # <<>> /\ Blur /\ History /\ shown' = <<>>
   /\ UNCHANGED <<edits, grant, destroyed, refusal, delivered, leftovers, finishing>>
@@ -259,9 +259,9 @@ ShownStabilizes == <>[](/\ cookie = 0 /\ edits = <<>> /\ shown = preedit
 ----------------------------------------------------------------------------
 \* 安全性（Safety）
 
-\* 异步写请求队列严格按 FIFO 顺序获锁执行。
-AsyncFIFO == [][cookie' # 0 /\ Len(edits') < Len(edits) =>
-                 cookie' = Head(edits) /\ edits' = Tail(edits)]_all
+\* 一次异步授锁只移除对应请求。
+GrantOne == [][cookie' # 0 /\ edits' # edits =>
+               cookie' \in Range(edits) /\ Range(edits') = Range(edits) \ {cookie'}]_all
 \* 已销毁的 context 绝不会被授予写锁，也不会保留待清理计划。
 NoGrantAfterDestroy == {cookie, finishing} \cap destroyed = {}
 \* 同步写请求被拒时，不得破坏已排队的异步请求、文档、输出队列与 preedit。
@@ -328,6 +328,9 @@ NeverShownLate == ~(injected /\ Settled /\ Aligned /\ shown # preedit)
 NeverStale == ~(cookie # 0 /\ cookie # ctx)
 NeverFinishedLate == ~(finishing # 0 /\ finishing \notin leftovers /\ shown # <<>>)
 NeverOvertaken == ~(cookie = ctx /\ ctx \in Range(edits))
+\* 新 visit 先获锁时，旧 visit 的请求仍在排队。
+NeverNewFirst == [][~(BeginEdit /\ cookie' = ctx /\ ctx \in Range(edits)
+                      /\ ctx \notin Range(edits') /\ edits' # <<>>)]_all
 NeverRefused == ~(refusal = "request" /\ edits # <<>>)
 NeverDeclined == refusal # "composition" \/ preedit = <<>>
 NeverDeclinedCommit == [][~(DeclineComposition /\ TextRun(outq[ctx]) > 0)]_all

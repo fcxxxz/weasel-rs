@@ -462,6 +462,16 @@ impl AuxWindow {
 }
 
 impl Window {
+    pub(crate) fn candidates_visible(&self) -> bool {
+        let visible = |hwnd| unsafe { IsWindowVisible(hwnd).as_bool() };
+        visible(self.hwnd.get())
+            || self
+                .auxiliary
+                .borrow()
+                .values()
+                .any(|surface| visible(surface.hwnd.get()))
+    }
+
     /// 初始化窗口状态；此时尚未创建 HWND。
     ///
     /// `canvas` 与 `runtime` 的实际操作必须留在窗口所属 UI 线程。`preview` 决定窗口

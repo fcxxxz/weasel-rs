@@ -602,6 +602,14 @@ handover.reaches("waits", "新启动的 Server 等待旧进程或部署进程释
 
 # ------------------------------------------------------------------ 候选窗
 
+visibility = Model("visibility", "Visibility", dict(Bugs=set()))
+visibility.holds("current", "TIP 只采信当前显示编号的有效回报", ["CurrentReport", "FreshReport"])
+visibility.breaks("old", "迟到的回报使新列表误报可见", "CurrentReport", bug="Old")
+visibility.breaks("timeout", "Renderer 停滞后仍报告可见", "FreshReport", bug="Forever")
+visibility.breaks("disconnect", "Renderer 断线通知未撤回显示", "CurrentReport", bug="Keep")
+visibility.breaks("delay", "传输延迟错误地延长可见时间", "FreshReport", bug="Extend")
+visibility.reaches("shown", "有效回报使 TIP 确认可见", "NeverShown")
+
 candidates = Model("candidates", "CandidateWindow", dict(
     MaxSeg=2, LeaseT=5, RefreshT=2, IoT=1, DrawT=1,
     LinkT=1, MaxStall=0, Bugs=set()))

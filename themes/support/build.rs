@@ -41,6 +41,7 @@ fn main() {
             "Windows.Win32.TerminateProcess",
             "Windows.Win32.SetWindowPos",
             "Windows.Win32.ShowWindow",
+            "Windows.Win32.IsWindowVisible",
             "Windows.Win32.GetDpiForWindow",
             "Windows.Win32.SetThreadDpiAwarenessContext",
             "Windows.Win32.MonitorFromRect",

@@ -395,7 +395,9 @@ impl RimeSession {
                         ..Default::default()
                     };
                 }
-                None | Some(RendererEventAction::Unspecified) => Ok(false),
+                None | Some(RendererEventAction::Unspecified | RendererEventAction::Visibility) => {
+                    Ok(false)
+                }
             }
         };
         self.read_response(result.unwrap_or(false), String::new())

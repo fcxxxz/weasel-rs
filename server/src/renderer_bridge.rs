@@ -17,7 +17,7 @@ use weasel_common::{
 };
 
 /// 候选窗渲染快照的租约有效期与续租间隔，对应 `CandidateWindow.tla` 中的 `LeaseT` 与 `RefreshT`。
-const LEASE: Duration = Duration::from_secs(3);
+const LEASE: Duration = Duration::from_millis(weasel_common::input::CANDIDATE_LEASE_MS as u64);
 const RENEW_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 查询渲染器是否支持外置预编辑区。
@@ -174,6 +174,7 @@ pub(crate) fn spawn(
             (engine.notifier())();
             let mut events = client.subscribe();
             let mut dirty = true;
+            let mut observed = None;
             let mut renewal = tokio::time::interval(RENEW_INTERVAL);
             renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // One connection/task owns both directions; reconnect drops its subscription.
@@ -185,6 +186,14 @@ pub(crate) fn spawn(
                 };
                 dirty = false;
                 if let Some(snapshot) = latest {
+                    let next = (snapshot.visible && snapshot.visibility_id != 0)
+                        .then_some((snapshot.session_id, snapshot.visibility_id));
+                    if observed != next {
+                        if let Some((session, id)) = observed {
+                            hub.visibility(session, id, 0);
+                        }
+                        observed = next;
+                    }
                     if client.publish(Payload::RenderSnapshot(snapshot)).is_err() {
                         break;
                     }
@@ -194,7 +203,11 @@ pub(crate) fn spawn(
                     event = events.recv() => match event {
                         Ok(envelope) => {
                             if let Some(Payload::RendererEvent(event)) = envelope.payload {
-                                if !hub.click(&event) {
+                                if event.visibility_id != 0 {
+                                    if observed == Some((event.session_id, event.visibility_id)) {
+                                        hub.visibility(event.session_id, event.visibility_id, event.visible_until_ms);
+                                    }
+                                } else if !hub.click(&event) {
                                     let _ = engine.try_send(Work::Renderer(event));
                                 }
                             }
@@ -205,6 +218,9 @@ pub(crate) fn spawn(
                     _ = renewal.tick() => publisher.renew(),
                     _ = client.disconnected() => break,
                 }
+            }
+            if let Some((session, id)) = observed {
+                hub.visibility(session, id, 0);
             }
             publisher.preedit.store(false, Ordering::Release);
             (engine.notifier())();
@@ -226,6 +242,7 @@ pub(crate) fn render_snapshot(
     RenderSnapshot {
         sequence: 0, // Assigned only when published; independent of input revision.
         lease_ms: 0,
+        visibility_id: 0,
         session_id,
         revision,
         active: true,

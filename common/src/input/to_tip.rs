@@ -33,6 +33,7 @@ pub enum FromServer {
     Busy,
     /// Server 转发的用户候选窗操作，TIP 收到后会将其作为输入事件回传给 Server。
     Candidate(proto::CandidateAction),
+    Visibility(proto::Visibility),
     /// 无法识别或格式无效的消息，TIP 应直接忽略。
     Unknown,
 }
@@ -168,6 +169,7 @@ impl From<ServerFrame> for FromServer {
                 read_snapshot(snapshot).map_or(Self::Unknown, Self::Probed)
             }
             Some(Body::CandidateAction(action)) => Self::Candidate(action),
+            Some(Body::Visibility(report)) => Self::Visibility(report),
             None => Self::Unknown,
         }
     }

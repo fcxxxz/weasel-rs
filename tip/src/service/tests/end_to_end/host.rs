@@ -71,6 +71,7 @@ pub struct TextStore {
     pub(super) top: Cell<i32>,
     /// 不为 `None` 时由 `GetTextExt` 原样返回，用于模拟返回文本点或全零矩形的宿主。
     pub(super) rect: Cell<Option<RECT>>,
+    pub(super) clipped: Cell<bool>,
     pub(super) screen: Cell<RECT>,
     /// 下次 `GetTextExt` 时触发的一次性回调，用于模拟取样期间重入布局变化。
     pub(super) on_rect: RefCell<Option<Box<dyn FnOnce()>>>,
@@ -107,6 +108,7 @@ impl TextStore {
             top: Cell::default(),
             on_rect: RefCell::default(),
             rect: Cell::default(),
+            clipped: Cell::default(),
             screen: Cell::default(),
             postponed: Cell::new(0),
             text_before_composition: RefCell::default(),
@@ -600,7 +602,7 @@ impl ITextStoreACP_Impl for TextStore_Impl {
                 right: end * WIDTH,
                 bottom: self.top.get() + HEIGHT,
             });
-            *clipped = false.into();
+            *clipped = self.clipped.get().into();
         }
         let callback = self.on_rect.take();
         if let Some(callback) = callback {

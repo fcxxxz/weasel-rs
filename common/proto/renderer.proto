@@ -55,6 +55,8 @@ message RenderSnapshot {
   // 候选窗可见状态（visible）的租约有效期（毫秒）。超时未收到新快照时，Renderer 自动隐藏候选窗，
   // 以防 Server 异常停滞导致窗口残留；为 0 表示不限制。
   uint32 lease_ms = 17;
+  // 非零时请求 Renderer 回报实际显隐。
+  uint64 visibility_id = 18;
 }
 
 // 一次有明确身份的中英文模式提示
@@ -81,9 +83,10 @@ enum RendererEventAction {
   RENDERER_EVENT_ACTION_NAVIGATE_NEXT = 3;
   RENDERER_EVENT_ACTION_DISMISS = 4;
   RENDERER_EVENT_ACTION_OPEN_EMOJI_PANEL = 5;
+  RENDERER_EVENT_ACTION_VISIBILITY = 6;
 }
 
-// Renderer 返回给 Server 的用户交互
+// Renderer 返回给 Server 的用户交互或显隐回报
 message RendererEvent {
   uint64 session_id = 1;
   RendererEventAction action = 2;
@@ -93,4 +96,7 @@ message RendererEvent {
   ContextToken token = 4;
   // snapshot 对应的输入状态版本
   uint64 revision = 5;
+  // 非零时为显隐回报，不触发用户操作。
+  uint64 visibility_id = 6;
+  uint64 visible_until_ms = 7;
 }

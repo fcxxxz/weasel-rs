@@ -445,6 +445,8 @@ struct Presentation {
     indicator_duration: Duration,
     /// 当前候选窗租约的到期时刻；到期前未收到续租快照时自动隐藏候选窗。
     lease_end: Option<Instant>,
+    /// 同一快照仅在窗口显隐变化时再次报告。
+    reported: Option<(u64, bool)>,
 }
 
 impl Presentation {
@@ -522,8 +524,46 @@ impl Presentation {
             })
     }
 
+    fn report_visibility(&mut self) {
+        let Some(snapshot) = self
+            .last
+            .as_ref()
+            .filter(|s| s.visibility_id != 0 && s.visible)
+        else {
+            return;
+        };
+        let visible = self.backend.candidates_visible();
+        let state = (snapshot.sequence, visible);
+        if self.reported == Some(state) {
+            return;
+        }
+        let remaining = self.lease_end.map_or(0, |end| {
+            end.saturating_duration_since(Instant::now()).as_millis() as u64
+        });
+        let event = RendererEvent {
+            session_id: snapshot.session_id,
+            action: weasel_common::message::RendererEventAction::Visibility.into(),
+            visibility_id: snapshot.visibility_id,
+            visible_until_ms: if visible {
+                weasel_common::input::uptime_ms().saturating_add(remaining)
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        if self
+            .events
+            .sender
+            .try_send((self.events.owner, event))
+            .is_ok()
+        {
+            self.reported = Some(state);
+        }
+    }
+
     /// 隐藏后端并立即取出、报告它产生的通知。
     fn hide(&mut self) {
+        self.reported = None;
         self.backend.hide();
         crate::notifications::drain(self.theme_name, self.backend.as_mut());
     }
@@ -686,6 +726,7 @@ fn run_ui(
             content_id: 0,
             indicator_deadline: None,
             indicator_duration,
+            reported: None,
             lease_end: None,
         };
         // Preview startup includes its first render. Failed initialization or
@@ -774,6 +815,7 @@ fn run_ui(
             let health = presentation.backend.check_health();
             crate::notifications::drain(registration.name(), presentation.backend.as_mut());
             health?;
+            presentation.report_visibility();
         }
         if indicator_timer != 0 {
             let _ = KillTimer(None, indicator_timer);
@@ -978,12 +1020,16 @@ mod tests {
 
     #[derive(Default)]
     struct Calls {
+        visible: bool,
         rendered: Vec<u64>,
         hidden: usize,
         refreshed: usize,
     }
     struct FakeBackend(Arc<Mutex<Calls>>);
     impl ThemeBackend for FakeBackend {
+        fn candidates_visible(&self) -> bool {
+            self.0.lock().unwrap().visible
+        }
         fn render(
             &mut self,
             snapshot: &crate::theme_api::CandidateView,
@@ -1014,6 +1060,7 @@ mod tests {
             content_id: 0,
             indicator_deadline: None,
             indicator_duration: Duration::from_millis(800),
+            reported: None,
             lease_end: None,
         };
         let mut snapshot = RenderSnapshot {
@@ -1043,7 +1090,7 @@ mod tests {
     fn candidates_disappear_unless_renewed() {
         const LEASE_MS: u32 = 50;
         let calls = Arc::new(Mutex::new(Calls::default()));
-        let (sender, _) = tokio::sync::mpsc::channel(1);
+        let (sender, mut reports) = tokio::sync::mpsc::channel(1);
         let mut ui = Presentation {
             theme_name: "test",
             capabilities: crate::theme_api::ThemeCapabilities::CANDIDATES_ONLY,
@@ -1053,6 +1100,7 @@ mod tests {
             content_id: 0,
             indicator_deadline: None,
             indicator_duration: Duration::ZERO,
+            reported: None,
             lease_end: None,
         };
         let mut snapshot = RenderSnapshot {
@@ -1063,15 +1111,25 @@ mod tests {
                 ..Default::default()
             }),
             items: vec![Default::default()],
+            visibility_id: 7,
             lease_ms: LEASE_MS,
             ..Default::default()
         };
         ui.apply(1, Some(snapshot.clone())).unwrap();
+        ui.report_visibility();
+        assert_eq!(reports.try_recv().unwrap().1.visible_until_ms, 0);
+        calls.lock().unwrap().visible = true;
+        ui.report_visibility();
+        let event = reports.try_recv().unwrap().1;
+        assert_eq!(event.visibility_id, 7);
+        assert!(event.visible_until_ms > 0);
         let first = ui.next_deadline().unwrap();
         thread::sleep(Duration::from_millis(1));
         snapshot.sequence += 1;
         ui.apply(1, Some(snapshot.clone())).unwrap();
         assert!(ui.next_deadline().unwrap() > first);
+        ui.report_visibility();
+        assert!(reports.try_recv().unwrap().1.visible_until_ms >= event.visible_until_ms);
         ui.expire_lease();
         assert_eq!(calls.lock().unwrap().rendered.len(), 1);
         assert_eq!(calls.lock().unwrap().hidden, 0);
@@ -1100,6 +1158,7 @@ mod tests {
             content_id: 0,
             indicator_deadline: None,
             indicator_duration: Duration::ZERO,
+            reported: None,
             lease_end: Some(Instant::now() + LEASE),
         };
         let mut timer = 0;
@@ -1136,6 +1195,7 @@ mod tests {
             content_id: 0,
             indicator_deadline: None,
             indicator_duration: Duration::from_millis(800),
+            reported: None,
             lease_end: None,
         };
         let mut snapshot = RenderSnapshot {

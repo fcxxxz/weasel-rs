@@ -6,6 +6,7 @@ fn main() {
         .input_default()
         .filters([
             "Windows.Win32.GetKeyState",
+            "Windows.Win32.GetTickCount64",
             "Windows.Win32.GetNamedPipeClientProcessId",
             "Windows.Win32.GetNamedPipeServerProcessId",
             "Windows.Win32.CoCreateGuid",

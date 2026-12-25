@@ -138,7 +138,7 @@ pub fn generate() {
             "Windows.Win32.DefWindowProcW", "Windows.Win32.GetWindowLongPtrW",
             "Windows.Win32.SetWindowLongPtrW", "Windows.Win32.GWLP_USERDATA",
             "Windows.Win32.GetClientRect", "Windows.Win32.GetCursorPos", "Windows.Win32.GetWindowRect",
-            "Windows.Win32.SetWindowPos", "Windows.Win32.ShowWindow", "Windows.Win32.SWP_NOSIZE",
+            "Windows.Win32.SetWindowPos", "Windows.Win32.ShowWindow", "Windows.Win32.IsWindowVisible", "Windows.Win32.SWP_NOSIZE",
             "Windows.Win32.GetDpiForWindow", "Windows.Win32.SetCapture", "Windows.Win32.GetCapture",
             "Windows.Win32.ReleaseCapture", "Windows.Win32.TrackMouseEvent", "Windows.Win32.TME_LEAVE",
             "Windows.Win32.SetTimer", "Windows.Win32.KillTimer",

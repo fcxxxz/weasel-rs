@@ -23,6 +23,9 @@ impl WasmBackend {
 }
 
 impl ThemeBackend for WasmBackend {
+    fn candidates_visible(&self) -> bool {
+        self.window.candidates_visible()
+    }
     /// 取出并清空窗口积累的诊断通知。
     fn take_notices(&mut self) -> Vec<ThemeNotice> {
         self.window.take_notices()

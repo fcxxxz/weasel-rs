@@ -199,19 +199,25 @@ impl Service {
             .get(&connection)
             .and_then(|attached| attached.composing_since)
             .unwrap_or_default();
-        let anchor = self
+        let layout = self
             .hub
             .layout(connection)
-            .filter(|layout| Seq(layout.applied_seq) >= since)
+            .filter(|layout| Seq(layout.applied_seq) >= since);
+        let anchor = layout
             .and_then(|layout: Layout| layout.anchor)
             .map(screen_rect)
             .unwrap_or_default();
-        let snapshot = render_snapshot(
+        let mut snapshot = render_snapshot(
             connection.renderer_session(),
             session.candidates().0,
             &ime.view(),
             &anchor,
         );
+        if snapshot.visible
+            && let Some(layout) = layout
+        {
+            snapshot.visibility_id = layout.visibility_id;
+        }
         self.hub.show(connection, snapshot)
     }
 }
