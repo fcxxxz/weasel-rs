@@ -1,4 +1,4 @@
-//! 提供 Rime 部署的 Windows/XAML 进度窗口，并在初始化失败时回退到原生 Task Dialog。
+//! 提供 Rime 部署与同步的 Windows/XAML 进度窗口，并在初始化失败时回退到原生 Task Dialog。
 //!
 //! 窗口及 XAML 对象由调用线程创建和销毁；部署工作线程通过有界邮箱回传日志与最终状态。
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -32,6 +32,7 @@ use weasel_common::{
     comrt::{ComApartment, WinRtApartment},
     deploy_protocol::DeployComplete,
     process::SingleInstance,
+    rime_task::RimeTask,
     task_dialog::{Element as TaskDialogElement, TaskDialog, TaskDialogController},
 };
 use windows_core::Interface;
@@ -43,23 +44,23 @@ use crate::deploy_job::{PREVIEW_LIMIT, UiMailbox, UiSink, diagnostic};
 /// 标记部署工作线程已报告完成，使窗口过程此后允许响应关闭请求。
 static FINISHED: AtomicBool = AtomicBool::new(false);
 
-/// 启动部署界面；XAML 初始化失败时复用部署锁启动 Task Dialog 兼容界面。
+/// 启动部署或同步的进度窗口；XAML 初始化失败时复用部署锁启动 Task Dialog 兼容界面。
 ///
 /// 界面流程正常结束时返回 `Ok(())`；锁获取、界面启动失败且无法回退，或部署失败时返回错误。
-pub fn run() -> Result<(), String> {
+pub fn run(task: RimeTask) -> Result<(), String> {
     let result = (|| {
         let guard = SingleInstance::acquire("deploy-ui-active").map_err(|e| e.to_string())?;
         with_fallback(
             guard,
             |guard| unsafe {
                 let _apartment = WinRtApartment::initialize_sta().map_err(|e| e.to_string())?;
-                run_initialized(guard)
+                run_initialized(task, guard)
             },
-            run_task_dialog,
+            |guard| run_task_dialog(task, guard),
         )
     })();
     if let Err(error) = &result {
-        diagnostic(&format!("deployment UI failed: {error}"));
+        diagnostic(&format!("{} UI failed: {error}", task.id()));
         crate::deploy_telemetry::Telemetry::stdout().finish_and_wait(
             weasel_common::deploy_protocol::DeployComplete {
                 success: false,
@@ -103,11 +104,14 @@ fn with_fallback<G>(
 ///
 /// 部署线程先于模态对话框启动，因此即使 Task Dialog 自身创建失败，同一个任务仍会在
 /// 后台完成并返回结果。控制器会缓存创建前到达的日志，完成前禁用“确定”按钮。
-fn run_task_dialog(guard: SingleInstance) -> Result<DeployComplete, String> {
+fn run_task_dialog(task: RimeTask, guard: SingleInstance) -> Result<DeployComplete, String> {
     let log_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let hyperlink_path = log_path.clone();
-    let dialog = TaskDialog::new("小狼毫RS", "正在部署 Rime 数据")
-        .content("完整部署界面在当前系统上不可用，正在创建部署日志……")
+    let label = task.label();
+    let dialog = TaskDialog::new("小狼毫RS", format!("正在{label} Rime 数据"))
+        .content(format!(
+            "完整{label}界面在当前系统上不可用，正在创建{label}日志……"
+        ))
         .marquee(true, 30)
         .ok_enabled(false)
         .on_hyperlink(move |target| {
@@ -116,11 +120,11 @@ fn run_task_dialog(guard: SingleInstance) -> Result<DeployComplete, String> {
             }
             open_deploy_log(&hyperlink_path);
         });
-    let sink = Arc::new(TaskDialogSink::new(dialog.controller(), log_path));
+    let sink = Arc::new(TaskDialogSink::new(task, dialog.controller(), log_path));
     let ui: Arc<dyn UiSink> = sink;
     let worker = thread::Builder::new()
         .name("rime-deploy-task-dialog-worker".into())
-        .spawn(move || crate::deploy_job::run(Some(ui), guard))
+        .spawn(move || crate::deploy_job::run(task, Some(ui), guard))
         .map_err(|e| e.to_string())?;
     let shown = dialog.show();
     let done = worker
@@ -156,13 +160,19 @@ fn open_deploy_log(log_path: &Arc<Mutex<Option<PathBuf>>>) {
 
 /// 在 Task Dialog 中公布专用日志链接，并在部署完成后停止进度动画。
 struct TaskDialogSink {
+    task: RimeTask,
     controller: TaskDialogController,
     log_path: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl TaskDialogSink {
-    fn new(controller: TaskDialogController, log_path: Arc<Mutex<Option<PathBuf>>>) -> Self {
+    fn new(
+        task: RimeTask,
+        controller: TaskDialogController,
+        log_path: Arc<Mutex<Option<PathBuf>>>,
+    ) -> Self {
         Self {
+            task,
             controller,
             log_path,
         }
@@ -175,7 +185,10 @@ impl TaskDialogSink {
             .unwrap_or_else(|p| p.into_inner())
             .is_some()
         {
-            format!("{message}\n\n<a href=\"deploy-log\">打开部署日志</a>")
+            format!(
+                "{message}\n\n<a href=\"deploy-log\">打开{}日志</a>",
+                self.task.label()
+            )
         } else {
             message.to_owned()
         }
@@ -187,7 +200,7 @@ impl UiSink for TaskDialogSink {
         *self.log_path.lock().unwrap_or_else(|p| p.into_inner()) = Some(path.to_owned());
         self.controller.set_text(
             TaskDialogElement::Content,
-            self.content("正在部署 Rime 数据。"),
+            self.content(&format!("正在{} Rime 数据。", self.task.label())),
         );
     }
 
@@ -198,11 +211,11 @@ impl UiSink for TaskDialogSink {
     fn finish(&self, done: DeployComplete) {
         self.controller.set_text(
             TaskDialogElement::MainInstruction,
-            if done.success {
-                "Rime 数据部署完成"
-            } else {
-                "Rime 数据部署失败"
-            },
+            format!(
+                "Rime 数据{}{}",
+                self.task.label(),
+                if done.success { "完成" } else { "失败" }
+            ),
         );
         self.controller
             .set_text(TaskDialogElement::Content, self.content(&done.message));
@@ -304,7 +317,10 @@ impl Drop for LayoutBinding {
 /// `guard` 在工作线程启动前由调用线程持有；启动成功后转移给工作线程，使部署锁覆盖
 /// 整个任务。XAML/窗口初始化阶段的错误会保留该锁供外层回退；启动工作线程后的错误
 /// 不得触发第二次部署。函数返回前清理邮箱窗口句柄、回调绑定和窗口相关资源。
-unsafe fn run_initialized(guard: &mut Option<SingleInstance>) -> Result<(), String> {
+unsafe fn run_initialized(
+    task: RimeTask,
+    guard: &mut Option<SingleInstance>,
+) -> Result<(), String> {
     let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let mut cursor = POINT::default();
     let _ = GetCursorPos(&mut cursor);
@@ -323,19 +339,20 @@ unsafe fn run_initialized(guard: &mut Option<SingleInstance>) -> Result<(), Stri
         .ok()
         .map_err(|e| e.to_string())?;
     let work = monitor_info.rcWork;
-    let name = w!("Weasel-RS: Rime 部署");
+    let class_name = w!("WeaselRS.Deploy");
+    let title = HSTRING::from(format!("Weasel-RS: Rime {}", task.label()));
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: GetModuleHandleW(None),
         hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-        lpszClassName: name,
+        lpszClassName: class_name,
         ..Default::default()
     };
     let _ = RegisterClassW(&class);
     let window = Window(CreateWindowExW(
         0,
-        name,
-        name,
+        class_name,
+        &title,
         (WS_CAPTION | WS_THICKFRAME) as u32,
         work.left,
         work.top,
@@ -348,7 +365,8 @@ unsafe fn run_initialized(guard: &mut Option<SingleInstance>) -> Result<(), Stri
     ));
     if window.0.0.is_null() {
         return Err(format!(
-            "创建部署窗口失败：{}",
+            "创建{}窗口失败：{}",
+            task.label(),
             std::io::Error::last_os_error()
         ));
     }
@@ -375,7 +393,8 @@ unsafe fn run_initialized(guard: &mut Option<SingleInstance>) -> Result<(), Stri
         .map_err(|e| e.to_string())?;
     let child = native.WindowHandle().map_err(|e| e.to_string())?;
     let input: IDesktopWindowXamlSourceNative2 = source.0.cast().map_err(|e| e.to_string())?;
-    let root: Grid = XamlReader::Load(&HSTRING::from(include_str!("deploy.xaml")))
+    let xaml = include_str!("deploy.xaml").replace("@TASK@", task.label());
+    let root: Grid = XamlReader::Load(&HSTRING::from(xaml))
         .map_err(|e| e.to_string())?
         .cast()
         .map_err(|e| e.to_string())?;
@@ -516,7 +535,7 @@ unsafe fn run_initialized(guard: &mut Option<SingleInstance>) -> Result<(), Stri
     let guard = guard.take().ok_or("deployment already started")?;
     let worker = thread::Builder::new()
         .name("rime-deploy-ui-worker".into())
-        .spawn(move || crate::deploy_job::run(Some(sender), guard))
+        .spawn(move || crate::deploy_job::run(task, Some(sender), guard))
         .map_err(|e| e.to_string())?;
     let mut text = LogBuffer::default();
     let mut message = MSG::default();

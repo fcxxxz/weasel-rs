@@ -12,6 +12,7 @@ use crate::{
 use weasel_common::{
     command_menu,
     logging::ComponentLogger,
+    rime_task::RimeTask,
     task_dialog::{TaskDialog, TaskDialogIcon},
 };
 use windows_strings::{HSTRING, PCWSTR, w};
@@ -245,7 +246,10 @@ fn show_menu(window: HWND) {
             let disabled = busy
                 && matches!(
                     id,
-                    command_menu::DEPLOY | command_menu::RESTART | command_menu::SERVICE
+                    command_menu::DEPLOY
+                        | command_menu::SYNC
+                        | command_menu::RESTART
+                        | command_menu::SERVICE
                 );
             let checked = running && id == command_menu::SERVICE;
             let flags = if id == 0 {
@@ -289,7 +293,8 @@ fn handle_command(window: HWND, command: u32) {
             show_about(window, &weasel_common::about::information("broker"));
         }
         command_menu::DIAGNOSTICS => show_diagnostics(window),
-        command_menu::DEPLOY => begin_operation(window, Operation::Deploy),
+        command_menu::DEPLOY => begin_operation(window, Operation::RimeTask(RimeTask::Deploy)),
+        command_menu::SYNC => begin_operation(window, Operation::RimeTask(RimeTask::Sync)),
         command_menu::RESTART => begin_operation(window, Operation::Restart),
         command_menu::SERVICE => {
             let operation = if service_supervisor::is_running() {
@@ -367,7 +372,7 @@ fn show_operation_result(window: HWND) {
 fn show_diagnostics(window: HWND) {
     let mut info = weasel_common::about::information("broker");
     info.push_str(&format!(
-        "\n\n正在部署/重启：{}\n正在退出：{}\n{}",
+        "\n\n正在部署/同步/重启：{}\n正在退出：{}\n{}",
         operations::is_busy(),
         service_supervisor::is_stopping(),
         service_supervisor::diagnostic_summary()

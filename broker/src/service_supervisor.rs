@@ -67,9 +67,9 @@ struct BrokerState {
     operation: Operation,
 }
 
-/// 后台部署、停止或重启期间从监督器临时借出的服务资源。
+/// 后台部署、同步、停止或重启期间从监督器临时借出的服务资源。
 ///
-/// `Deploy` 只取得 server，`Restart` 与 `Stop` 同时取得 server 和 renderer。操作完成后必须调用
+/// `RimeTask` 只取得 server，`Restart` 与 `Stop` 同时取得 server 和 renderer。操作完成后必须调用
 /// [`restore_after_operation`] 归还资源；这样耗时操作无需长期占用共享状态锁。
 pub(crate) struct OperationServices {
     pub(crate) settings: crate::settings_rpc::SettingsStore,
@@ -317,7 +317,7 @@ fn monitor_child(shared: &Arc<Mutex<BrokerState>>, component: ManagedComponent) 
     if !retry.ready(now) {
         return;
     }
-    // 部署 UI 仍可能持有 Rime 数据锁，server 不得与其并发启动。
+    // 部署或同步进程仍可能持有 Rime 数据锁，server 不得与其并发启动。
     if component == ManagedComponent::Server && SingleInstance::acquire("server").is_err() {
         retry.failed(now);
         diagnostic("Server restart deferred: server instance lock unavailable");
@@ -374,12 +374,12 @@ pub(crate) fn shutdown_all() {
     }
 }
 
-/// 为部署操作请求 server 优雅退出。
+/// 为部署或同步操作请求 server 优雅退出。
 pub(crate) fn shutdown_server(services: &mut OperationServices) -> Result<(), String> {
     shutdown_component(
         &mut services.server,
         default_pipe_name(),
-        "broker is preparing to deploy Rime data",
+        "broker is preparing to run a Rime task",
     )
 }
 

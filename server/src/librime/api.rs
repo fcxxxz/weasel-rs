@@ -39,10 +39,13 @@ impl RimeLibraryApi {
             }};
         }
         field!(setup);
+        field!(set_notification_handler);
         field!(initialize);
         field!(finalize);
+        field!(join_maintenance_thread);
         field!(deployer_initialize);
         field!(deploy);
+        field!(sync_user_data);
         field!(create_session);
         field!(destroy_session);
         field!(process_key);

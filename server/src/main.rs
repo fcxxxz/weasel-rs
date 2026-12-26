@@ -36,6 +36,7 @@ use weasel_common::{
         UserNotification, UserNotificationSeverity, envelope::Payload,
     },
     process::{RuntimePaths, SingleInstance},
+    rime_task::RimeTask,
     rpc::{RpcClient, RpcServer, default_pipe_name, try_default_broker_pipe_name},
     settings::{self, ConfigSnapshot},
 };
@@ -400,23 +401,27 @@ fn main() -> std::process::ExitCode {
 }
 
 #[tokio::main]
-/// 根据命令行模式启动部署界面、独立部署任务或常驻服务。
+/// 根据命令行模式启动部署或同步的进度窗口、任务本身或常驻服务。
 ///
-/// 常驻服务使用单实例锁；部署在具名线程中持有用户数据锁，线程错误和 panic
+/// 常驻服务使用单实例锁；部署和同步在具名线程中持有用户数据锁，线程错误和 panic
 /// 都会转换为启动错误。
 async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
-    let deploy_ui_mode = args.iter().any(|arg| arg == "--deploy-ui");
-    let deploy_mode = args.iter().any(|arg| arg == "--deploy");
+    let requested = |argument: fn(RimeTask) -> &'static str| {
+        RimeTask::ALL
+            .into_iter()
+            .find(|task| args.iter().any(|arg| arg == argument(*task)))
+    };
     let mut paths = RuntimePaths::discover()?;
-    if deploy_ui_mode {
+    if let Some(task) = requested(RimeTask::ui_argument) {
         paths.ensure()?;
-        init_logging(&paths, &format!("deploy-ui-{}", std::process::id()))?;
-        return deploy_ui::run().map_err(Into::into);
+        init_logging(&paths, &format!("{}-ui-{}", task.id(), std::process::id()))?;
+        return deploy_ui::run(task).map_err(Into::into);
     }
+    let task = requested(RimeTask::argument);
     let _instance = match SingleInstance::acquire("server") {
         Ok(instance) => instance,
         Err(error) => {
-            if deploy_mode {
+            if task.is_some() {
                 return Err(error.into());
             }
             tracing::info!("server instance already running");
@@ -426,7 +431,7 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Er
     let settings = match load_broker_settings().await {
         Ok(settings) => Some(settings),
         // 安装后的首次部署可能早于 Broker 启动。
-        Err(_) if deploy_mode => Some(settings::load(&paths, |warning| eprintln!("{warning}"))),
+        Err(_) if task.is_some() => Some(settings::load(&paths, |warning| eprintln!("{warning}"))),
         Err(error) => {
             eprintln!("weasel-server: broker settings unavailable: {error}; using Rime defaults");
             None
@@ -436,16 +441,20 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Er
         paths.user_data = dir.to_owned();
     }
     paths.ensure()?;
-    if deploy_mode {
+    if let Some(task) = task {
         return std::thread::Builder::new()
-            .name("rime-deploy".into())
+            .name(format!("rime-{}", task.id()))
             .spawn(move || {
                 let _data_lock = data_lock::DataLock::acquire(&paths.user_data)?;
-                init_logging(&paths, "deploy")?;
-                librime::Librime::deploy(&paths.executable_directory, &paths.user_data)
+                init_logging(&paths, task.id())?;
+                let run = match task {
+                    RimeTask::Deploy => librime::Librime::deploy,
+                    RimeTask::Sync => librime::Librime::sync,
+                };
+                run(&paths.executable_directory, &paths.user_data)
             })?
             .join()
-            .map_err(|_| "deployment thread panicked")?
+            .map_err(|_| format!("{} thread panicked", task.id()))?
             .map_err(Into::into);
     }
     serve(paths, settings).await.map_err(Into::into)

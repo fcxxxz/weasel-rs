@@ -16,6 +16,7 @@ pub const SETTINGS: u32 = 1011;
 pub const CHECK_UPDATES: u32 = 1012;
 /// 切换算法服务的运行与停止状态；菜单项勾选时表示服务正在运行。
 pub const SERVICE: u32 = 1013;
+pub const SYNC: u32 = 1014;
 
 pub const ITEMS: &[(u32, &str)] = &[
     (SETTINGS, "设置 (&S)"),
@@ -31,7 +32,8 @@ pub const ITEMS: &[(u32, &str)] = &[
     // 分隔线
     (0, ""),
     (SERVICE, "算法服务 (&E)"),
-    (DEPLOY, "重新部署Rime (&D)"),
+    (DEPLOY, "部署 (&D)"),
+    (SYNC, "同步 (&Y)"),
     (EXIT, "退出 (&X)"),
 ];
 

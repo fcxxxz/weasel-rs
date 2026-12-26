@@ -5,10 +5,11 @@ mod loader;
 mod raw;
 
 use std::{
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, c_char, c_void},
     mem::size_of,
     path::Path,
     rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use weasel_common::message::{
@@ -136,9 +137,68 @@ impl Librime {
 
     /// 执行一次独立的 librime 数据部署流程。
     ///
-    /// 成功完成部署后先调用 `finalize` 再返回；部署函数返回非真值、必需入口
-    /// 缺失或加载/路径配置失败时返回错误。
+    /// 部署函数返回非真值、必需入口缺失或加载/路径配置失败时返回错误。
     pub fn deploy(base_dir: &Path, user_data_dir: &Path) -> Result<(), String> {
+        Self::with_deployer(base_dir, user_data_dir, |api| unsafe {
+            let deploy = api.required("deploy", (*api.api).deploy)?;
+            if deploy() == RIME_TRUE {
+                Ok(())
+            } else {
+                Err("librime deploy returned failure".to_owned())
+            }
+        })
+    }
+
+    /// 执行一次独立的 librime 用户数据同步流程，直到后台任务结束才返回。
+    ///
+    /// `sync_user_data` 的返回值只表示后台线程已启动，任务是否成功要从 `deploy` 通知得知。
+    pub fn sync(base_dir: &Path, user_data_dir: &Path) -> Result<(), String> {
+        unsafe extern "C" fn on_notification(
+            failed: *mut c_void,
+            _: raw::RimeSessionId,
+            message_type: *const c_char,
+            message_value: *const c_char,
+        ) {
+            unsafe {
+                if CStr::from_ptr(message_type) == c"deploy"
+                    && CStr::from_ptr(message_value) == c"failure"
+                {
+                    (*failed.cast::<AtomicBool>()).store(true, Ordering::Release);
+                }
+            }
+        }
+
+        Self::with_deployer(base_dir, user_data_dir, |api| unsafe {
+            let set_handler = api.required(
+                "set_notification_handler",
+                (*api.api).set_notification_handler,
+            )?;
+            let sync = api.required("sync_user_data", (*api.api).sync_user_data)?;
+            let join = api.required(
+                "join_maintenance_thread",
+                (*api.api).join_maintenance_thread,
+            )?;
+            let failed = AtomicBool::new(false);
+            set_handler(Some(on_notification), failed.as_ptr().cast());
+            let started = sync() == RIME_TRUE;
+            join();
+            set_handler(None, std::ptr::null_mut());
+            if !started {
+                Err("librime sync_user_data returned failure".to_owned())
+            } else if failed.load(Ordering::Acquire) {
+                Err("librime reported failed sync tasks".to_owned())
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// 以部署模式初始化 librime 并执行 `run`，无论其成败都先调用 `finalize` 再返回。
+    fn with_deployer(
+        base_dir: &Path,
+        user_data_dir: &Path,
+        run: impl FnOnce(&RimeLibraryApi) -> Result<(), String>,
+    ) -> Result<(), String> {
         let library = RimeLibrary::load(&base_dir.join("rime.dll"))?;
         let api = unsafe { RimeLibraryApi::load(library.api().as_ptr(), true)? };
         let app_name = CString::new("rime.weasel-rs").expect("static app name has no NUL");
@@ -156,13 +216,9 @@ impl Librime {
         unsafe {
             api.required("setup", (*api.api).setup)?(&mut traits);
             api.required("deployer_initialize", (*api.api).deployer_initialize)?(&mut traits);
-            let deployed = api.required("deploy", (*api.api).deploy)?() == RIME_TRUE;
+            let result = run(&api);
             api.required("finalize", (*api.api).finalize)?();
-            if deployed {
-                Ok(())
-            } else {
-                Err("librime deploy returned failure".to_owned())
-            }
+            result
         }
     }
 
@@ -794,6 +850,45 @@ mod input_mode_tests {
             session.context_action(ContextAction::Focus).ascii_mode,
             Some(false)
         );
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    #[ignore = "需要下载 librime"]
+    fn sync_waits_for_the_backup_and_reports_task_failures() {
+        let base = std::env::temp_dir().join(format!("weasel-sync-test-{}", std::process::id()));
+        let user = base.join("user");
+        fs::create_dir_all(&user).unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../artifacts/librime/dist/lib/rime.dll"),
+            base.join("rime.dll"),
+        )
+        .expect("已下载 librime");
+        fs::write(user.join("default.custom.yaml"), "patch: {}\n").unwrap();
+        let installation = |sync_dir: &Path| {
+            let sync_dir = sync_dir.display();
+            fs::write(
+                user.join("installation.yaml"),
+                format!("installation_id: test\nsync_dir: '{sync_dir}'\n"),
+            )
+            .unwrap();
+        };
+
+        installation(&base.join("sync"));
+        Librime::sync(&base, &user).unwrap();
+        assert!(base.join("sync/test/default.custom.yaml").is_file());
+
+        // 同步目录的位置被普通文件占用，任务启动后才会失败
+        fs::write(base.join("occupied"), "").unwrap();
+        installation(&base.join("occupied"));
+        assert!(Librime::sync(&base, &user).is_err());
+
+        let _ = fs::remove_dir_all(base);
     }
 }
 

@@ -1,4 +1,4 @@
-//! Broker 后台部署、停止与重启服务的操作。
+//! Broker 后台部署、同步、停止与重启服务的操作。
 
 use std::{
     process::Stdio,
@@ -18,10 +18,11 @@ use crate::{
 use weasel_common::{
     logging::ComponentLogger,
     process::SingleInstance,
+    rime_task::RimeTask,
     rpc::{default_pipe_name, default_renderer_pipe_name},
 };
 
-/// 是否已有部署或重启操作正在进行或等待 UI 读取结果。
+/// 是否已有部署、同步或重启操作正在进行或等待 UI 读取结果。
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// 后台操作尚未被托盘线程读取的结果。
 static RESULT: Mutex<Option<OperationOutcome>> = Mutex::new(None);
@@ -103,7 +104,7 @@ pub(crate) fn begin(operation: Operation, notify: impl Fn() + Send + Sync + 'sta
             };
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match operation {
-                    Operation::Deploy => deploy(&mut services),
+                    Operation::RimeTask(task) => run_rime_task(&mut services, task),
                     Operation::Restart => restart_components(&mut services),
                     Operation::Stop => {
                         match stop_components(&mut services, "user stopped the service") {
@@ -156,10 +157,13 @@ async fn bounded_operation<T>(
     let mut future = std::pin::pin!(future);
     loop {
         if service_supervisor::is_stopping() {
-            return Err("broker shutdown interrupted deployment observation; deployment process left running".into());
+            return Err(
+                "broker shutdown interrupted Rime task observation; task process left running"
+                    .into(),
+            );
         }
         if Instant::now() >= deadline {
-            return Err("deployment observation timed out; deployment process left running".into());
+            return Err("Rime task observation timed out; task process left running".into());
         }
         if let Ok(result) = tokio::time::timeout(Duration::from_millis(100), future.as_mut()).await
         {
@@ -168,8 +172,8 @@ async fn bounded_operation<T>(
     }
 }
 
-/// 执行部署 UI 工作流，并在部署方释放数据后恢复普通 server。
-fn deploy(services: &mut OperationServices) -> OperationOutcome {
+/// 停止 server，通过进度窗口执行部署或同步，并在对方释放数据后恢复普通 server。
+fn run_rime_task(services: &mut OperationServices, task: RimeTask) -> OperationOutcome {
     let result = (|| -> Result<(), String> {
         service_supervisor::shutdown_server(services)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -180,15 +184,16 @@ fn deploy(services: &mut OperationServices) -> OperationOutcome {
             use std::io::Write;
             use weasel_common::deploy_protocol::wait_for_completion;
 
-            let mut log = ComponentLogger::for_paths(&services.paths, "broker-deploy")
-                .map_err(|error| error.to_string())?;
+            let mut log =
+                ComponentLogger::for_paths(&services.paths, &format!("broker-{}", task.id()))
+                    .map_err(|error| error.to_string())?;
             let mut child = tokio::process::Command::new(
                 services
                     .paths
                     .executable_directory
                     .join("weasel-server.exe"),
             )
-            .arg("--deploy-ui")
+            .arg(task.ui_argument())
             .current_dir(&services.paths.executable_directory)
             .creation_flags(CREATE_NO_WINDOW as u32)
             .kill_on_drop(false)
@@ -196,8 +201,8 @@ fn deploy(services: &mut OperationServices) -> OperationOutcome {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| format!("could not start deployment UI: {error}"))?;
-            let _ = writeln!(log, "[broker] deployment UI started pid={:?}", child.id());
+            .map_err(|error| format!("could not start Rime task UI: {error}"))?;
+            let _ = writeln!(log, "[broker] Rime task UI started pid={:?}", child.id());
             let mut stdout = child.stdout.take().unwrap();
             let result = bounded_operation(
                 async {
@@ -217,7 +222,7 @@ fn deploy(services: &mut OperationServices) -> OperationOutcome {
             )
             .await;
             let _ = log.flush();
-            // 完成协议到达后部署 UI 仍可显示结果窗口，不需要等待它退出。
+            // 完成协议到达后进度窗口仍可显示结果窗口，不需要等待它退出。
             drop(child);
             result
         })?;
@@ -226,7 +231,7 @@ fn deploy(services: &mut OperationServices) -> OperationOutcome {
 
     let mut restoration = Ok(());
     if services.server.is_none() && services.keeps_running {
-        // 部署 UI 崩溃后，其工作线程仍可能短暂持有 Rime 数据锁。
+        // 进度窗口崩溃后，其工作线程仍可能短暂持有 Rime 数据锁。
         if !service_supervisor::is_stopping() {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -253,7 +258,10 @@ fn deploy(services: &mut OperationServices) -> OperationOutcome {
                     Err(lock_error) => {
                         let error = workflow_result(
                             result,
-                            Err(format!("无法确认部署进程已释放数据：{lock_error}")),
+                            Err(format!(
+                                "无法确认{}进程已释放数据：{lock_error}",
+                                task.label()
+                            )),
                         )
                         .unwrap_err();
                         service_supervisor::diagnostic(&error);
@@ -295,8 +303,8 @@ fn deploy(services: &mut OperationServices) -> OperationOutcome {
     }
     match workflow_result(result, restoration) {
         Err(error) => {
-            service_supervisor::diagnostic(&format!("deployment workflow failed: {error}"));
-            OperationOutcome::error(format!("部署流程异常：\n{error}"))
+            service_supervisor::diagnostic(&format!("{} workflow failed: {error}", task.id()));
+            OperationOutcome::error(format!("{}流程异常：\n{error}", task.label()))
         }
         Ok(()) => OperationOutcome::success(),
     }

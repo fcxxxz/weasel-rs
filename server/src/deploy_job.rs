@@ -1,4 +1,4 @@
-//! 在独立任务中运行 Rime 数据部署，并向界面和遥测输出有限日志预览。
+//! 在独立任务中运行 Rime 数据部署或同步，并向界面和遥测输出有限日志预览。
 //!
 //! 部署进程的标准输出与错误输出会并发读取，避免子进程因管道写满而停滞。界面邮箱
 //! 只保留有上限的预览文本，完成状态单独保存，不会被日志溢出挤掉。
@@ -14,7 +14,9 @@ use std::{
     },
 };
 use tokio::io::AsyncReadExt;
-use weasel_common::{deploy_protocol::DeployComplete, process::SingleInstance};
+use weasel_common::{
+    deploy_protocol::DeployComplete, process::SingleInstance, rime_task::RimeTask,
+};
 
 pub const PREVIEW_LIMIT: usize = 256 * 1024;
 
@@ -31,31 +33,32 @@ pub trait UiSink: Send + Sync {
     fn finish(&self, done: DeployComplete);
 }
 
-/// 本次部署专用的原始输出文件。
+/// 本次部署或同步专用的原始输出文件。
 ///
-/// 每次部署覆盖上一份 `deploy-output.log`，避免高频部署不断积累文件。每次写入都会刷新，
-/// 因而用户可以在部署尚未结束时通过界面链接查看当前内容。
+/// 每次执行覆盖同一任务的上一份 `output-<任务>.log`，避免不断积累文件。文件名不能以任务标识
+/// 开头，否则 `ComponentLogger` 会按前缀把它当作旧日志删除。每次写入都会刷新，因而用户可以在
+/// 任务尚未结束时通过界面链接查看当前内容。
 struct OutputLog {
     path: PathBuf,
     writer: BufWriter<std::fs::File>,
 }
 
 impl OutputLog {
-    fn create() -> Result<Self, String> {
+    fn create(task: RimeTask) -> Result<Self, String> {
         let paths = weasel_common::process::RuntimePaths::discover().map_err(|e| e.to_string())?;
         paths.ensure().map_err(|e| e.to_string())?;
-        let path = paths.logs.join("deploy-output.log");
+        let path = paths.logs.join(format!("output-{}.log", task.id()));
         let file = OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
             .open(&path)
-            .map_err(|e| format!("无法创建部署日志 {}：{e}", path.display()))?;
+            .map_err(|e| format!("无法创建{}日志 {}：{e}", task.label(), path.display()))?;
         let mut log = Self {
             path,
             writer: BufWriter::new(file),
         };
-        log.record("INFO", "小狼毫RS Rime 数据部署开始。")
+        log.record("INFO", &format!("小狼毫RS Rime 数据{}开始。", task.label()))
             .map_err(|e| e.to_string())?;
         Ok(log)
     }
@@ -198,14 +201,14 @@ pub fn diagnostic(message: &str) {
     tracing::info!(message, "deployment diagnostic");
 }
 
-/// 执行部署子进程，并将有限日志预览、遥测和最终状态发送给接收方。
+/// 执行部署或同步子进程，并将有限日志预览、遥测和最终状态发送给接收方。
 ///
-/// 此函数拥有单实例守卫直到部署结果确定。提供 UI 接收器时，由 UI 生命周期负责接收
+/// 此函数拥有单实例守卫直到任务结果确定。提供 UI 接收器时，由 UI 生命周期负责接收
 /// 完成状态；无界面模式则最多等待两秒刷出标准输出遥测，避免继承的管道无限阻塞退出。
-pub fn run(ui: Option<Arc<dyn UiSink>>, guard: SingleInstance) -> DeployComplete {
-    diagnostic("deployment worker started");
+pub fn run(task: RimeTask, ui: Option<Arc<dyn UiSink>>, guard: SingleInstance) -> DeployComplete {
+    diagnostic(&format!("{} worker started", task.id()));
     let telemetry = crate::deploy_telemetry::Telemetry::stdout();
-    let mut output_log = match OutputLog::create() {
+    let mut output_log = match OutputLog::create(task) {
         Ok(log) => {
             if let Some(ui) = &ui {
                 ui.log_path(log.path());
@@ -233,15 +236,15 @@ pub fn run(ui: Option<Arc<dyn UiSink>>, guard: SingleInstance) -> DeployComplete
         .enable_all()
         .build()
         .map_err(|e| e.to_string())
-        .and_then(|runtime| runtime.block_on(run_process(&mut publish)));
+        .and_then(|runtime| runtime.block_on(run_process(task, &mut publish)));
     let done = match result {
         Ok(status) => DeployComplete {
             success: status.success(),
             exit_code: status.code(),
             message: if status.success() {
-                "Rime 数据部署成功。".into()
+                format!("Rime 数据{}成功。", task.label())
             } else {
-                format!("Rime 数据部署失败：{status}")
+                format!("Rime 数据{}失败：{status}", task.label())
             },
         },
         Err(error) => DeployComplete {
@@ -270,25 +273,30 @@ pub fn run(ui: Option<Arc<dyn UiSink>>, guard: SingleInstance) -> DeployComplete
     done
 }
 
-/// 启动原生部署子进程，同时读取 stdout 与 stderr 并增量解码 UTF-8。
+/// 启动执行任务的子进程，同时读取 stdout 与 stderr 并增量解码 UTF-8。
 ///
-/// 子进程退出即视为部署完成，即使管道因继承句柄尚未 EOF 也不继续等待；退出前残余
+/// 子进程退出即视为任务完成，即使管道因继承句柄尚未 EOF 也不继续等待；退出前残余
 /// 输出尽力读取。启动、路径发现或等待子进程失败时返回可展示的错误文本。
 async fn run_process(
+    task: RimeTask,
     publish: &mut impl FnMut(&str, String),
 ) -> Result<std::process::ExitStatus, String> {
     let paths = weasel_common::process::RuntimePaths::discover().map_err(|e| e.to_string())?;
     let exe = paths.executable_directory.join("weasel-server.exe");
     let mut child = tokio::process::Command::new(&exe)
-        .arg("--deploy")
+        .arg(task.argument())
         .current_dir(&paths.executable_directory)
         .creation_flags(crate::bindings::CREATE_NO_WINDOW as u32)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("无法启动部署进程：{e}"))?;
-    diagnostic(&format!("native deployer started pid={:?}", child.id()));
+        .map_err(|e| format!("无法启动{}进程：{e}", task.label()))?;
+    diagnostic(&format!(
+        "{} process started pid={:?}",
+        task.id(),
+        child.id()
+    ));
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let mut out_buffer = [0; 16384];
@@ -302,7 +310,7 @@ async fn run_process(
             biased;
             result = child.wait() => {
                 let exit = result.map_err(|e| e.to_string())?;
-                diagnostic(&format!("native deployer exited: {exit}"));
+                diagnostic(&format!("{} process exited: {exit}", task.id()));
                 // Process exit releases the native data lock; inherited pipe handles
                 // must not delay completion. Trailing diagnostics are best effort.
                 break exit;
