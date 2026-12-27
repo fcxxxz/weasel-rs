@@ -1,5 +1,4 @@
-//! 在测试宿主中运行 `verification/tsf/cases.json` 定义的单步编辑与连续轨迹，
-//! 打印 `TSF_EDIT` / `TSF_TRACE` 观测记录，供 `verification/tsf/check.py` 对照 `TsfIpc` 规约校验。
+//! 导出编辑、连续轨迹与布局观测，供 verification/tsf/check.py 与 TSF 规约比对。
 use super::super::trace;
 use super::*;
 use crate::service::context::ContextState;
@@ -186,4 +185,110 @@ fn export_tsf_trace(case: &str, steps: &[(String, String)]) {
         }
     }
     assert!(!desk.has_text_to_write());
+}
+
+#[test]
+#[ignore = "由 verification/tsf/check.py --layout 收集连续定位"]
+fn export_tsf_layout() -> windows_core::Result<()> {
+    let desk = Desk::new();
+    desk.type_keys("n");
+    desk.wait_for("首次定位", || desk.server.has_anchor());
+    let sink: ITfTextLayoutSink = desk.service.to_interface();
+    let context = &desk.documents[0].context;
+    let view = unsafe { context.GetActiveView()? };
+    let probe = |[x, y, w, h]: [i32; 4],
+                 clipped: bool,
+                 [left, top, right, bottom]: [i32; 4]|
+     -> windows_core::Result<_> {
+        desk.store().screen.set(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        });
+        desk.store().rect.set(Some(RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }));
+        desk.store().clipped.set(clipped);
+        trace::PLACEMENT.take();
+        unsafe { sink.OnLayoutChange(context, TF_LC_CHANGE, &view) }.ok()?;
+        desk.wait_for("布局取样", || {
+            desk.store().grant();
+            trace::PLACEMENT.get().is_some()
+        });
+        Ok(
+            match trace::PLACEMENT
+                .take()
+                .ok_or(windows_core::Error::from_hresult(crate::boundary::E_FAIL))?
+            {
+                trace::Placement::Retain => json!("retain"),
+                trace::Placement::Publish(anchor) => json!(anchor),
+            },
+        )
+    };
+    let grid = |screens: &[[i32; 4]],
+                xs: &[i32],
+                ys: &[i32],
+                widths: &[i32],
+                heights: &[i32]|
+     -> windows_core::Result<()> {
+        for &screen in screens {
+            for &x in xs {
+                for &y in ys {
+                    for &w in widths {
+                        for &h in heights {
+                            for clipped in [false, true] {
+                                for previous in [false, true] {
+                                    // 用真实布局通知建立前态，避免直接改 TIP 的缓存。
+                                    let before = probe(
+                                        [5, 5, 0, if previous { 0 } else { 20 }],
+                                        false,
+                                        [0, 0, 10, 30],
+                                    )?;
+                                    let after = probe([x, y, w, h], clipped, screen)?;
+                                    // 再次越界，观测上一步是否错误地缓存了隐藏位置。
+                                    let follow = probe([10, 10, 1, 0], false, [0, 0, 10, 10])?;
+                                    println!(
+                                        "TSF_LAYOUT {}",
+                                        json!([
+                                            [x, y, w, h, clipped, screen, previous],
+                                            before,
+                                            after,
+                                            follow
+                                        ])
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    let edges = [0, 5, 10];
+    let sizes = [-1, 0, 1];
+    grid(
+        &[
+            [0, 0, 10, 10],
+            [5, 0, 5, 10],
+            [0, 5, 10, 5],
+            [10, 0, 5, 10],
+            [0, 10, 10, 5],
+        ],
+        &edges,
+        &edges,
+        &sizes,
+        &sizes,
+    )?;
+    grid(
+        &[[0, 0, 0, 0], [0, 0, 2560, 1600], [-80, 10, 80, 50]],
+        &[-81, -80, -79, -1, 0, 1, 79, 80, 2559, 2560],
+        &[-1, 0, 1, 9, 10, 11, 49, 50, 1527, 1599, 1600],
+        &[0, 1, 2, 13, 2560],
+        &[0, 1, 52],
+    )
 }

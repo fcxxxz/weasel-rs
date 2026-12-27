@@ -9,7 +9,7 @@ import suite as ipc  # noqa: E402
 sys.path.pop(0)
 
 TEMPORAL = ipc.TEMPORAL | {
-    "Spec", "NoExpiredEdit", "WholeGrant", "FinishOwnRange", "NeverTerminated",
+    "Spec", "HostSpec", "CacheTransition", "NoExpiredEdit", "WholeGrant", "FinishOwnRange", "NeverTerminated",
     "NeverDestroyedPending", "AsyncFIFO", "GrantOne", "RejectedIntact", "NoSpin", "Routing",
     "NoPhantom", "CallbackReturns", "NeverUnwritten", "NeverDeclinedCommit", "NeverRevoked",
     "InlineBatch", "CurrentLayout", "NeverDeferred", "NoEarlyStart", "UseTop", "NeverRevisited", "NeverRestart",
@@ -138,19 +138,38 @@ key("reach/repeat", expect="NeverRepeat")
 key("reach/confirm", expect="NeverConfirmed")
 key("reach/forward", expect="NeverPassed")
 
-# 4. TsfLayout：锚点矩形取样、DPI 转换与发布新鲜度
-layout = model("TsfLayout", "LayoutSpec", MaxChanges=1, **base)
-layout("layout/change", "Spec", "CurrentAnchor", "BothCorners", "SendFresh", MaxChanges=2)
-layout("layout/update", "Spec", "CurrentAnchor", "BothCorners", "SendFresh", N=2, MaxCtx=1)
+# 4. TsfSystem：锚点矩形取样、DPI 转换与发布新鲜度
+layout = model("TsfSystem", "SystemSpec", MaxChanges=1, **base)
+layout_checks = ("Spec", "HostSpec", "CurrentAnchor", "BothCorners", "SendFresh", "CacheScope", "CacheTransition")
+layout("layout/change", *layout_checks, MaxChanges=2)
+layout("layout/update", *layout_checks, N=2, MaxCtx=1)
 layout("fault/screen", expect="CurrentAnchor", bug="StaleView")
 layout("fault/cancel", expect="CurrentAnchor", bug="AfterCancel", N=2, MaxCtx=1)
 layout("fault/drop", expect="SendFresh", bug="DropAnchor")
+layout("fault/fallback", expect="SendFresh", bug="SkipFallback")
 layout("fault/anchor", expect="CurrentAnchor", bug="StaleAnchor")
 layout("fault/dpi", expect="BothCorners", bug="HalfScaled")
+layout("reach/retained", expect="NeverRetained")
+layout("fault/system-cache", expect="CacheScope", bug="LeakAnchor")
 layout("reach/scroll", expect="NeverScrolled")
 layout("reach/round-trip", expect="NeverReturned", MaxChanges=2)
 layout("reach/left", expect="NeverOnLeft")
 layout("reach/supersede", expect="NeverSuperseded", N=2, MaxCtx=1)
+
+geometry = model("MCGeometry", "SmallSpec")
+geometry("layout/geometry", "VisibleFallback", "Placement", "RetainVerified")
+desktop = model("MCGeometry", "DesktopSpec")
+desktop("layout/desktop", "VisibleFallback", "Placement", "RetainVerified")
+desktop("fault/cache-hidden", expect="RetainVerified", bug="CacheHidden")
+desktop("reach/stardew", expect="NeverStardew")
+geometry("fault/point-only", expect="VisibleFallback", bug="PointOnly")
+geometry("fault/clipped", expect="VisibleFallback", bug="RejectClipped")
+
+anchor = model("MCLayout", "HistorySpec")
+anchor("layout/history", "VerifiedOnly", "CurrentDecision")
+anchor("fault/cache-corner", expect="VerifiedOnly", bug="CacheCorner")
+anchor("fault/anchor-leak", expect="VerifiedOnly", bug="LeakAnchor")
+anchor("reach/retain-twice", expect="NeverRetainTwice")
 
 # 5. TsfLifetime：激活、停用资源释放与 context 栈
 life = model("TsfLifetime", "Spec")

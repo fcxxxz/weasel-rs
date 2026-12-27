@@ -16,8 +16,8 @@ use proptest::{prelude::*, test_runner::TestCaseResult};
 use weasel_ipc_core::{
     client::PROGRESS_LIMIT,
     keyboard::{
-        self, GIVE_UP, INSPECT_INTERVAL, KeyKind, Keyboard, OUTPUT_CAPACITY, OUTPUT_TIMEOUT, PAUSE,
-        PROBE_LIMIT, Preedit, Reply, Tick, Types, Verdict, WAIT,
+        self, FAST_WAIT, GIVE_UP, INSPECT_INTERVAL, KeyKind, Keyboard, OUTPUT_CAPACITY,
+        OUTPUT_TIMEOUT, PAUSE, PROBE_LIMIT, Preedit, Reply, SLOW_WAIT, Tick, Types, Verdict,
     },
     message::{Position, Seq, ToServer, ToTip, WINDOW},
     server::{BUSY_INTERVAL, Engine, Reaction, Schedule, Sessions},
@@ -831,8 +831,13 @@ impl Desk {
         };
 
         let mut verdict = self.keyboard.key_down(key, self.now);
-        if verdict == Verdict::Wait {
-            verdict = self.wait(handled)?;
+        if let Verdict::Wait(limit) = verdict {
+            let expected = match key.kind {
+                KeyKind::Letter | KeyKind::Pick => FAST_WAIT,
+                KeyKind::Control | KeyKind::Combo => SLOW_WAIT,
+            };
+            prop_assert_eq!(limit, expected, "HostStallBounded");
+            verdict = self.wait(handled, limit)?;
         }
         let passes = match verdict {
             Verdict::Pass => true,
@@ -843,7 +848,7 @@ impl Desk {
                 }
                 self.keyboard.take_back_key()
             }
-            Verdict::Wait => return Err(TestCaseError::fail("HostStallBounded")),
+            Verdict::Wait(_) => return Err(TestCaseError::fail("HostStallBounded")),
         };
         if passes {
             if let Some(held) = self.held.last_mut() {
@@ -854,7 +859,7 @@ impl Desk {
         Ok(())
     }
 
-    fn wait(&mut self, handled: usize) -> Result<Verdict, TestCaseError> {
+    fn wait(&mut self, handled: usize, limit: Duration) -> Result<Verdict, TestCaseError> {
         for _ in 0..handled {
             self.server_handles();
             while let Some(message) = self.to_tip.pop_front() {
@@ -867,7 +872,7 @@ impl Desk {
                 }
             }
         }
-        self.now += WAIT;
+        self.now += limit;
         Ok(self.keyboard.stop_waiting(self.now))
     }
 
@@ -1195,6 +1200,24 @@ impl Desk {
 
 proptest! {
     #![proptest_config(super::config())]
+
+    #[test]
+    fn modifier_commits_are_bounded(extra in 1..=WINDOW) {
+        let mut desk = Desk::new();
+        desk.step(Step::Connect)?;
+        desk.server_handles();
+        desk.receive_all(&mut None)?;
+        // 让引擎为修饰键的每次按下都直接提交一个字符，宿主暂不接受编辑。
+        for n in 0..OUTPUT_CAPACITY + extra {
+            let key = Key { id: n as KeyId, kind: KeyKind::Letter, fate: Fate::Commit, repeat: n > 0 };
+            desk.keyboard.modifier_down(0, Action::Key(key), key.repeat, desk.now);
+            desk.server_handles();
+            desk.receive_all(&mut None)?;
+            prop_assert!(desk.keyboard.output_len() <= OUTPUT_CAPACITY, "Bounded");
+        }
+        let expected: String = (0..OUTPUT_CAPACITY).map(|id| glyph(CONVERTED, id as KeyId)).collect();
+        prop_assert_eq!(desk.keyboard.edit().map(|edit| edit.text), Some(expected), "NothingLost");
+    }
 
     #[test]
     fn repeat_preserves_composition(

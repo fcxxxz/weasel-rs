@@ -2,8 +2,8 @@
 use super::*;
 use crate::keyboard::{self, Code, Injected, Key};
 use secure_input::{Decision, context_rejects_tip};
-use std::time::Instant;
-use weasel_ipc_core::keyboard::{Key as _, Tick, Verdict, WAIT};
+use std::time::{Duration, Instant};
+use weasel_ipc_core::keyboard::{Key as _, Tick, Verdict};
 
 /// 记录已在 `OnTestKey*` 阶段决定拦截的按键，避免紧随其后的 `OnKey*` 回调重复送入状态机。
 #[derive(Clone, Copy)]
@@ -231,12 +231,12 @@ impl TextService {
             }
             self.edit_now(&visit.state, owner)?;
         };
-        if verdict == Verdict::Wait {
-            verdict = self.wait()?;
+        if let Verdict::Wait(limit) = verdict {
+            verdict = self.wait(limit)?;
         }
         Ok(Some(match verdict {
             Verdict::Pass => true,
-            Verdict::Eat | Verdict::Wait => false,
+            Verdict::Eat | Verdict::Wait(_) => false,
             Verdict::PassOnceWritten => {
                 self.edit_now(&visit.state, owner)?;
                 self.is_current(visit)? && self.lock(&self.session)?.take_back_key()
@@ -244,12 +244,12 @@ impl TextService {
         }))
     }
 
-    /// 在有限时间窗口 `WAIT` 内同步等待 Server 返回当前按键的判定结果；
+    /// 在指定时限内同步等待 Server 返回当前按键的判定结果；
     /// 等待期间不持有任何锁且不泵送窗口消息，避免触发 TSF 重入。
-    fn wait(&self) -> Result<Verdict> {
+    fn wait(&self, limit: Duration) -> Result<Verdict> {
         #[cfg(test)]
         super::tests::trace::WAITS.set(super::tests::trace::WAITS.get() + 1);
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + limit;
         let inbox = self.lock(&self.session)?.inbox();
         // 超过等待期限后仍最后读取一次收件箱，避免错过恰好在超时瞬间到达的结果
         loop {

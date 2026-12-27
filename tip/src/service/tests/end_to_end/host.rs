@@ -22,10 +22,12 @@ pub enum Editing {
 }
 
 /// 模拟失败的宿主读取操作。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailingRead {
     Selection,
     Attributes,
+    TextExt,
+    ScreenExt,
 }
 
 /// 模拟单个输入框的文本存储与选区状态。
@@ -608,10 +610,11 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         if let Some(callback) = callback {
             callback();
         }
-        Ok(())
+        self.check_read(FailingRead::TextExt)
     }
 
     fn GetScreenExt(&self, _: TsViewCookie) -> Result<RECT> {
+        self.check_read(FailingRead::ScreenExt)?;
         Ok(self.screen.get())
     }
 

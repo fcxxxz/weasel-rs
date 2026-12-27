@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use weasel_ipc_core::keyboard::{GIVE_UP, INSPECT_INTERVAL, OUTPUT_TIMEOUT, WAIT};
+use weasel_ipc_core::keyboard::{FAST_WAIT, GIVE_UP, INSPECT_INTERVAL, OUTPUT_TIMEOUT};
 
 use weasel_common::{comrt::ComApartment, input::Mode};
 use windows_core::{ComObject, GUID, IUnknown, Interface, implement};
@@ -772,8 +772,8 @@ fn a_hung_server_blocks_the_host_only_briefly() {
 }
 
 fn check_hung_server(floods: bool) {
-    /// 除协议规定的 `WAIT` 等待上限外，额外预留测试环境的调度开销。
-    const LIMIT: Duration = WAIT.saturating_add(Duration::from_millis(200));
+    /// 除协议规定的 `FAST_WAIT` 等待上限外，额外预留测试环境的调度开销。
+    const LIMIT: Duration = FAST_WAIT.saturating_add(Duration::from_millis(200));
     let desk = Desk::new();
     desk.type_keys("n");
     desk.wait_for_text(0, "n");
@@ -2469,7 +2469,7 @@ fn a_cancelled_switch_does_not_override_a_later_shift() {
         let session = desk.service.session.try_lock().unwrap();
         session.mode() == Some(Mode::Ascii) && !session.is_switching_mode()
     });
-    std::thread::sleep(WAIT);
+    std::thread::sleep(FAST_WAIT);
     desk.pump();
     assert_eq!(desk.mode(), Some(Mode::Ascii));
 }
@@ -2535,7 +2535,7 @@ fn a_switch_whose_reply_was_lost_is_not_requested_again() {
     desk.wait_for("切换到英文", || {
         desk.settled_mode() == Some(Mode::Ascii)
     });
-    std::thread::sleep(WAIT);
+    std::thread::sleep(FAST_WAIT);
     desk.pump();
     assert_eq!(desk.settled_mode(), Some(Mode::Ascii));
 }
@@ -2559,7 +2559,7 @@ fn the_host_closing_the_keyboard_after_a_pending_shift_wins() {
     desk.wait_for("处理完 Shift", || {
         desk.server.keys() >= keys + 2 && desk.settled_mode() == Some(Mode::Ascii)
     });
-    std::thread::sleep(WAIT);
+    std::thread::sleep(FAST_WAIT);
     desk.pump();
     assert_eq!(desk.compartment_value(&OPEN), 0);
     assert_eq!(desk.settled_mode(), Some(Mode::Ascii));

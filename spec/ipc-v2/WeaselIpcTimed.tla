@@ -19,7 +19,8 @@
 EXTENDS WeaselIpc
 
 CONSTANTS
-  WaitT,      \* 宿主线程单次同步等待的时间上限
+  FastWait,   \* 字母与选字键的同步等待上限
+  SlowWait,   \* 控制键与组合键的同步等待上限
   GiveUpT,    \* 按键等待引擎返回结果的最长时间
   OutT,       \* 一项输出从进入队列起，等待宿主写入或重放完成的总时间上限
   BackoffT,   \* 重连退避间隔；即使收到 Rejected 要求更长退避，也以此为上限
@@ -39,6 +40,7 @@ CONSTANTS
 
 ASSUME LinkFaults \in BOOLEAN /\ Beats \in BOOLEAN
 ASSUME InspectT > 0 /\ ProbeT > 0
+ASSUME 0 < FastWait /\ FastWait <= SlowWait /\ SlowWait <= GiveUpT
 
 Never == 99
 
@@ -127,6 +129,10 @@ Carry     == tProgress' = IF Watching /\ Watching' /\ ~("GiveUpRenews" \in Bugs 
 Progress  == phase' # phase \/ applied' # applied \/ confirmed' > confirmed \/ passes' # passes
 BadReset  == tBad' = IF Able' THEN 0 ELSE tBad
 
+\* 等待期间 pending 只有当前按键。无关消息不重置本次等待。
+WaitLimit == IF waiting /\ IsControl(Head(pending)) THEN SlowWait ELSE FastWait
+WaitExpired == waiting /\ tWait >= WaitLimit
+
 \* 不涉及故障的常规本地步骤
 Local ==
   /\ \/ Type \/ Inject \/ InjectLost \/ Blur
@@ -135,13 +141,13 @@ Local ==
      \/ DeliverInjected
      \/ ("KeysStarveTimers" \in Bugs \/ ~Overdue) /\ Deliver
      \/ \E c \in 1..MaxCtx : Grant(c) \/ (Expired(c) /\ OutputTimeout(c))
-     \/ tWait >= WaitT /\ SyncTimeout
+     \/ WaitExpired /\ SyncTimeout
      \/ MustGiveUp /\ GiveUp
      \/ AtBoundary /\ Resume
      \/ InspectDue /\ (CloseOrphan \/ Probe)
      \/ ready /\ tDown >= BackoffT /\ Connect
      \/ LinkExpired /\ Disconnect
-     \/ /\ "TimeoutDisconnects" \in Bugs /\ tWait >= WaitT /\ Disconnect
+     \/ /\ "TimeoutDisconnects" \in Bugs /\ WaitExpired /\ Disconnect
      \/ \* 租约过期在真实环境中需满一个租约周期，此处放宽为断线后的任意时刻以增强覆盖
         ready /\ Expire
   /\ UNCHANGED tSrv
@@ -220,7 +226,7 @@ SrvHasWork == \E n \in (1..MaxConn) \ unread : n >= srvConn /\ c2s[n] # <<>>
 SrvBusy    == ready /\ ~hung /\ SrvHasWork
 
 Urgent ==
-  \/ waiting /\ tWait >= WaitT
+  \/ WaitExpired
   \/ /\ ~waiting
      /\ \/ osq # <<>>
         \/ Overdue /\ ~("KeysStarveTimers" \in Bugs /\ typed < N)
@@ -270,9 +276,8 @@ TSpec == TInit /\ [][TNext]_<<tvars, hist>>
 TLive == TSpec /\ WF_tvars(Step) /\ WF_tvars(Tick)
 
 ----------------------------------------------------------------------------
-\* T1. 单个按键最多阻塞宿主线程 WaitT；在未收到 Server 新消息期间，宿主线程累计阻塞也不超过 WaitT，
-\*     与按键数量无关。
-HostStallBounded == tWait <= WaitT /\ stall <= WaitT
+\* T1. 单键遵守各自的等待上限；未收到 Server 新消息时，两档等待不得累加。
+HostStallBounded == tWait <= WaitLimit /\ stall <= SlowWait
 
 \* T2. 任何按键最迟在 GiveUpT + OutT 内得到最终去向，与队列长度无关。
 KeyBounded == \A k \in Keys : Unresolved(k) => age[k] <= GiveUpT + OutT
@@ -334,6 +339,7 @@ TimeAdvances == []<>beat /\ []<>~beat
 
 ----------------------------------------------------------------------------
 \* 可达性探针
+NeverPastFastWait == ~(waiting /\ tWait > FastWait)
 Replaced(lost)    == conn > 1 /\ (conn - 1) \in lost
 \* 替换掉握手停滞的首条连接后，输入成功得到结果
 NeverAttachReplaced == ~(conn = 2 /\ 1 \in unread /\ sid = 1 /\ applied > 0 /\ srvConn = 2 /\ ran = 1)

@@ -128,6 +128,27 @@ impl Desk {
         }
     }
 
+    fn observe_layout(
+        &self,
+        rect: RECT,
+        failure: Option<FailingRead>,
+    ) -> windows_core::Result<Option<trace::Placement>> {
+        let sink: ITfTextLayoutSink = self.service.to_interface();
+        let context = &self.documents[self.focused].context;
+        let view = unsafe { context.GetActiveView()? };
+        let store = self.store();
+        store.rect.set(Some(rect));
+        store.set_failing_read(failure);
+        *store.on_rect.borrow_mut() = Some(Box::new(|| {}));
+        trace::PLACEMENT.take();
+        unsafe { sink.OnLayoutChange(context, TF_LC_CHANGE, &view) }.ok()?;
+        self.wait_for("读取文本矩形", || {
+            store.grant();
+            store.on_rect.borrow().is_none()
+        });
+        Ok(trace::PLACEMENT.take())
+    }
+
     /// 统一检查回调权限追踪与所有测试文档的锁访问、composition 配对及结束状态。
     fn check_store(&self) -> proptest::test_runner::TestCaseResult {
         prop_assert_eq!(trace::take_violation(), None, "TsfCallbacks");
@@ -482,7 +503,49 @@ proptest! {
         desk.check_store()?;
     }
 
-    /// 对应 `TsfLayout!CurrentAnchor` 与 `SendFresh`：`GetTextExt` 取样期间同视图发生重入滚动时，必须丢弃旧坐标并发布最新位置。
+    /// 对应 `MCLayout!VerifiedOnly`。不重置缓存，逐次核对发布、保留或放弃取样。
+    #[test]
+    fn layout_history(
+        steps in prop::collection::vec(
+            (prop::sample::select(vec![0, 2, 10]), -1..=1i32, any::<bool>(), any::<bool>(),
+             prop_oneof![8 => Just(None), 1 => Just(Some(FailingRead::TextExt)), 1 => Just(Some(FailingRead::ScreenExt))]),
+            1..=64),
+    ) {
+        use trace::Placement::{Publish, Retain};
+        let desk = Desk::new();
+        desk.type_keys("n");
+        desk.wait_for("首次定位", || desk.server.has_anchor());
+        // 视图不包含原点，确保能区分全零兜底和已验证的文字位置。
+        desk.store().screen.set(RECT { left: 1, top: 0, right: 10, bottom: 10 });
+        let mut verified = false;
+        for (x, width, normal, clipped, failure) in steps {
+            desk.store().clipped.set(clipped);
+            let height = i32::from(normal);
+            let rect = RECT { left: x, top: 0, right: x + width, bottom: height };
+            let actual = desk.observe_layout(rect, failure)?;
+            if failure == Some(FailingRead::TextExt) {
+                prop_assert_eq!(actual, None);
+                continue;
+            }
+            let expected = if width < 0 || (!normal && failure == Some(FailingRead::ScreenExt)) {
+                Publish(None)
+            } else if normal || x == 2 {
+                Publish(Some([x, 0, x + width, 1]))
+            } else if verified && (x != 0 || width != 0) {
+                Retain
+            } else {
+                Publish(Some([1, 0, 1, 1]))
+            };
+            prop_assert_eq!(actual, Some(expected));
+            verified = expected == Retain || (!normal && x == 2 && matches!(expected, Publish(Some(_))));
+        }
+        desk.store().set_failing_read(None);
+        desk.press(SPACE);
+        desk.wait_for_text(0, "N");
+        desk.check_store()?;
+    }
+
+    /// 对应 `TsfSystem!CurrentAnchor` 与 `SendFresh`：`GetTextExt` 取样期间同视图发生重入滚动时，必须丢弃旧坐标并发布最新位置。
     #[test]
     fn current_anchor(top in 1..=2000i32, scrolls in 1..4usize) {
         let desk = Desk::new();
@@ -777,4 +840,72 @@ proptest! {
         prop_assert_eq!(host.lifecycle().violation.get(), None, "Paired");
         desk.check_store()?;
     }
+}
+
+#[test]
+fn layout_recovery() -> windows_core::Result<()> {
+    let desk = Desk::new();
+    desk.type_keys("n");
+    desk.wait_for("首次定位", || desk.server.has_anchor());
+    let store = desk.store();
+    store.screen.set(RECT {
+        right: 10,
+        bottom: 10,
+        ..RECT::default()
+    });
+    let change = |left, right, failure| {
+        desk.observe_layout(
+            RECT {
+                left,
+                right,
+                ..RECT::default()
+            },
+            failure,
+        )
+    };
+    use trace::Placement::{Publish, Retain};
+    assert!(matches!(
+        change(2, 3, None)?,
+        Some(Publish(Some([2, 0, 3, 1])))
+    ));
+    assert!(change(4, 5, Some(FailingRead::TextExt))?.is_none());
+    assert!(matches!(change(10, 11, None)?, Some(Retain)));
+    for (right, failure) in [(3, Some(FailingRead::ScreenExt)), (1, None)] {
+        assert!(matches!(change(2, right, failure)?, Some(Publish(None))));
+        assert!(matches!(
+            change(10, 11, None)?,
+            Some(Publish(Some([0, 0, 0, 1])))
+        ));
+    }
+    let original = store.screen.get();
+    store.screen.set(RECT {
+        left: 1,
+        ..original
+    });
+    assert!(matches!(
+        change(0, 0, None)?,
+        Some(Publish(Some([1, 0, 1, 1])))
+    ));
+    store.screen.set(original);
+    assert!(matches!(
+        change(10, 11, None)?,
+        Some(Publish(Some([0, 0, 0, 1])))
+    ));
+    // 重复保留后结束 composition，下一次越界必须重新定位。
+    assert_eq!(change(2, 3, None)?, Some(Publish(Some([2, 0, 3, 1]))));
+    for _ in 0..2 {
+        assert_eq!(change(10, 11, None)?, Some(Retain));
+    }
+    desk.press(SPACE);
+    desk.wait_for_text(0, "N");
+    trace::PLACEMENT.take();
+    desk.type_keys("i");
+    desk.wait_for("新 composition 的首次定位", || {
+        trace::PLACEMENT.get().is_some()
+    });
+    assert_eq!(trace::PLACEMENT.take(), Some(Publish(Some([0, 0, 0, 1]))));
+    desk.wait_for("Server 收到新的兜底位置", || {
+        desk.server.anchor() == Some((0, 0))
+    });
+    Ok(())
 }

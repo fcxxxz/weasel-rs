@@ -7,7 +7,7 @@ use std::time::Duration;
 use proptest::prelude::*;
 use weasel_ipc_core::{
     client::PROGRESS_LIMIT,
-    keyboard::{GIVE_UP, INSPECT_INTERVAL, KeyKind, OUTPUT_TIMEOUT, PAUSE, WAIT},
+    keyboard::{FAST_WAIT, GIVE_UP, INSPECT_INTERVAL, KeyKind, OUTPUT_TIMEOUT, PAUSE, SLOW_WAIT},
     server::WORK_LIMIT,
 };
 
@@ -39,7 +39,8 @@ fn step() -> impl Strategy<Value = Step> {
     let writable = || prop::bool::weighted(0.6);
     let time = prop::sample::select(vec![
         Duration::from_millis(5),
-        WAIT,
+        FAST_WAIT,
+        SLOW_WAIT,
         PAUSE,
         GIVE_UP / 3,
         GIVE_UP,

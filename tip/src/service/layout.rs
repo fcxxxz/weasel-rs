@@ -321,38 +321,31 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                 // Transient geometry failure must not flood the key/log queue.
                 return Ok(());
             }
-            // 腾讯文档微信小程序的文档编辑区会返回 S_OK + 零尺寸文本点，且
-            // GetScreenExt 的小矩形可能先于文本点移动。
-            // 因此先校验并接受点状锚点，同一 composition 内暂时不匹配时保留已验证位置，
-            // 避免候选框闪烁或者消失。
-            let is_point = rect == RECT::default()
-                || (!clipped.as_bool() && rect.left == rect.right && rect.top == rect.bottom);
-            let mut can_retain = false;
-            let point_document = if is_point {
-                let document = unsafe { view.GetScreenExt() }
-                    .ok()
-                    .filter(|area| area.right > area.left && area.bottom > area.top);
-                can_retain = document.is_some() && rect != RECT::default();
-                document.is_some_and(|area| {
-                    let inside = rect.left >= area.left
-                        && rect.left < area.right
-                        && rect.top >= area.top
-                        && rect.top < area.bottom;
-                    // 部分宿主始终返回全零矩形，原点在视图外时用视图左上角兜底。
-                    if !inside && rect == RECT::default() {
+            // 零高文本无论宽度和裁剪状态，都尝试用可见视图定位。
+            let is_origin = rect == RECT::default();
+            let mut outside = false;
+            let point_document = rect.right >= rect.left
+                && rect.top == rect.bottom
+                && unsafe { view.GetScreenExt() }.is_ok_and(|area| {
+                    if area.right <= area.left || area.bottom <= area.top {
+                        return false;
+                    }
+                    if rect.left < area.left
+                        || rect.left >= area.right
+                        || rect.top < area.top
+                        || rect.top >= area.bottom
+                    {
+                        // 腾讯文档的视图可能先于文本移动，优先保留已验证的位置。
+                        outside = true;
                         rect = RECT {
                             left: area.left,
                             right: area.left,
                             top: area.top,
                             bottom: area.top,
                         };
-                        return true;
                     }
-                    inside
-                })
-            } else {
-                false
-            };
+                    true
+                });
             let mut rect = physical_text_rect(&view, rect);
             if point_document {
                 // 在 DPI 转换后补物理像素，计算真实行高。
@@ -361,6 +354,7 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                     rect.bottom = bottom;
                 }
             }
+            let is_valid = rect.right >= rect.left && rect.bottom > rect.top;
             if self.generation.load(Ordering::Acquire) != self.requested_generation
                 || self.session()?.shown_seq() != applied
                 || !self.state.is_same_visit(visit)
@@ -375,7 +369,6 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             {
                 return Ok(());
             }
-            let mut retain = false;
             {
                 let mut layout = self
                     .state
@@ -386,27 +379,31 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                 if layout.serial != *self.ticket {
                     return Ok(());
                 }
-                if point_document && rect.bottom > rect.top {
-                    layout.has_point_anchor = true;
-                } else if can_retain {
-                    // 保持现有位置而不是隐藏，防止闪烁。
-                    retain = layout.has_point_anchor;
-                } else {
-                    layout.clear_point_anchor();
+                if outside && !is_origin && layout.has_point_anchor {
+                    #[cfg(test)]
+                    super::tests::trace::PLACEMENT
+                        .set(Some(super::tests::trace::Placement::Retain));
+                    return Ok(());
                 }
+                // 视图左上角只是兜底位置，不能作为已验证的文本位置保留。
+                layout.has_point_anchor = point_document && !outside && is_valid;
             }
-            if retain {
-                return Ok(());
-            }
-            // 空 composition 的宽度可以为 0，但仍需具有有效的插入符高度
-            let is_valid = rect.right >= rect.left && rect.bottom > rect.top;
+
             #[cfg(test)]
             if is_valid && super::tests::trace::FIRST_TOP.get().is_none() {
                 super::tests::trace::FIRST_TOP.set(Some(rect.top));
             }
+            let anchor = is_valid.then(|| wire_rect(rect));
+            #[cfg(test)]
+            {
+                use super::tests::trace::{PLACEMENT, Placement};
+                PLACEMENT.set(Some(Placement::Publish(
+                    anchor.as_ref().map(|r| [r.left, r.top, r.right, r.bottom]),
+                )));
+            }
             self.session()?.send_layout(Layout {
                 applied_seq: applied.0,
-                anchor: is_valid.then(|| wire_rect(rect)),
+                anchor,
                 ..Layout::default()
             });
             Ok(())
@@ -524,8 +521,12 @@ fn physical_text_rect(view: &ITfContextView, rect: RECT) -> RECT {
 
 /// 同时转换矩形的左上与右下角点，避免产出混合坐标系的矩形。
 ///
-/// 对应 `TsfLayout!BothCorners`：任一角点转换失败时，整体回退为原始 `GetTextExt` 屏幕坐标。
+/// 对应 `TsfSystem!BothCorners`：任一角点转换失败时，整体回退为原始 `GetTextExt` 屏幕坐标。
 fn convert_rect(rect: RECT, mut convert: impl FnMut(&mut POINT) -> bool) -> RECT {
+    // 反向矩形缩放取整后可能变成看似有效的零宽插入符。
+    if rect.right < rect.left || rect.bottom < rect.top {
+        return rect;
+    }
     let mut start = POINT {
         x: rect.left,
         y: rect.top,
@@ -536,6 +537,10 @@ fn convert_rect(rect: RECT, mut convert: impl FnMut(&mut POINT) -> bool) -> RECT
     };
     if !convert(&mut start) || !convert(&mut end) {
         return rect;
+    }
+    // 缩放取整可能让原本有高度的两个角点落在同一行。
+    if rect.bottom > rect.top && end.y == start.y {
+        end.y = start.y.saturating_add(1);
     }
     RECT {
         left: start.x,
@@ -552,22 +557,43 @@ mod tests {
     proptest! {
         #[test]
         fn both_corners(
-            x in any::<i16>(), y in any::<i16>(), width in any::<u8>(), height in 1..=u8::MAX,
-            success in any::<[bool; 2]>(),
+            x in any::<i16>(), y in any::<i16>(), width in -1i32..=255, height in -1i32..=255,
+            success in any::<[bool; 2]>(), shrink in any::<bool>(),
         ) {
             let (left, top) = (i32::from(x), i32::from(y));
-            let right = left + i32::from(width);
-            let bottom = top + i32::from(height);
+            let right = left + width;
+            let bottom = top + height;
             let rect = RECT { left, top, right, bottom };
+            let scale = |v: i32| if shrink { v / 2 } else { v * 3 / 2 };
             let mut results = success.into_iter();
             let actual = convert_rect(rect, |p| {
                 // 即使失败，API 也可能改写传入的点。
-                p.x = p.x * 3 / 2;
-                p.y = p.y * 3 / 2;
+                p.x = scale(p.x);
+                p.y = scale(p.y);
                 results.next() == Some(true)
             });
-            let expected = [left, top, right, bottom].map(|v| if success == [true, true] { v * 3 / 2 } else { v });
+            let expected = if success == [true, true] && width >= 0 && height >= 0 {
+                [scale(left), scale(top), scale(right), scale(bottom).max(scale(top) + i32::from(height > 0))]
+            } else {
+                [left, top, right, bottom]
+            };
             prop_assert_eq!([actual.left, actual.top, actual.right, actual.bottom], expected);
+        }
+    }
+
+    #[test]
+    fn dpi_rounding_preserves_height_only_for_positive_ranges() {
+        for height in [0, 1] {
+            let rect = RECT {
+                top: 2,
+                bottom: 2 + height,
+                ..RECT::default()
+            };
+            let scaled = convert_rect(rect, |p| {
+                p.y /= 2;
+                true
+            });
+            assert_eq!((scaled.top, scaled.bottom), (1, 1 + height));
         }
     }
 

@@ -283,7 +283,8 @@ def progress_bound(c):
 
 
 timed = Model("timed", "WeaselIpcTimed", spec="TSpec", constants=protocol.constants | dict(
-    WaitT=1,            # 宿主线程单次同步等待上限
+    FastWait=1,         # 字母、选字键 30 ms
+    SlowWait=2,         # 控制键、组合键 100 ms
     GiveUpT=2,          # 队首按键等待引擎结果的超时上限
     OutT=2,             # 输出项等待宿主写入或重放完成的总上限
     BackoffT=1, WatchT=2, StartT=1,
@@ -297,6 +298,13 @@ timed = Model("timed", "WeaselIpcTimed", spec="TSpec", constants=protocol.consta
     Beats=False,        # 仅在验证时钟推进活性时开启
 ))
 BOUNDS = ["HostStallBounded", "KeyBounded", "NoTimeLock", "UsableTakesLetter", "HostGivenTime"]
+
+waits = replace(timed, constants=timed.constants | dict(N=1, SrvLat=NEVER, LinkFaults=False))
+waits.holds("wait-text", "字母与选字键只使用短等待", ["NeverPastFastWait", "HostStallBounded"],
+            Kinds={"P", "S", "A"})
+for key in ("C", "X"):
+    waits.reaches(f"wait-{key}", "控制键或组合键能够等到短等待上限之后", "NeverPastFastWait", Kinds={key})
+waits.holds("wait-mixed", "两档等待不累加", BOUNDS, N=2, Kinds={"P", "C", "X"})
 
 repeat = replace(timed, constants=timed.constants | dict(
     N=2, Kinds={"P", "R"}, SrvLat=NEVER, LinkFaults=False))
@@ -348,7 +356,7 @@ replace(timed, spec="TLive").holds("no-zeno", "离散时钟持续推进，不存
                                    N=2, MaxConn=2, MaxCrash=1, HostFaults=True, Beats=True)
 
 slow = replace(timed, constants=timed.constants | dict(
-    SrvLat=2, MaxConn=2, LinkFaults=False))   # 每条消息处理时间均超过 WaitT，但不发生故障
+    SrvLat=2, MaxConn=2, LinkFaults=False))   # 每条消息处理时间均超过 FastWait，但不发生故障
 slow.holds("slow", "Server 响应较慢但未故障时，TIP 不会自行断线重连",
            SAFETY + BOUNDS + ["NoSelfInflictedRestart"], GiveUpT=3)
 slow.holds("slow-one-key", "往返时间在 GiveUpT 以内的单个按键不会被放弃",

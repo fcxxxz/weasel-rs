@@ -6,7 +6,7 @@
 //! 1. 将已收到的 Server 消息全部交给 [`Keyboard::receive`]，再调用 [`Keyboard::tick`]；
 //!    这两步都可能直接接管并消费正在回调中的按键；
 //! 2. 如果回调中的按键未被消费，再交给 [`Keyboard::key_down`]；
-//! 3. 如果返回 [`Verdict::Wait`]，宿主线程最多同步等待 [`WAIT`]，期间继续投递收到的消息，
+//! 3. 如果返回 [`Verdict::Wait`]，宿主线程按返回的时限同步等待，期间继续投递收到的消息，
 //!    等待超时后调用 [`Keyboard::stop_waiting`]。
 //!
 //! 每次状态更新后，调用方都应排空 [`Keyboard::next_message`] 并发送；若 [`Keyboard::is_stalled`]
@@ -28,8 +28,10 @@ use crate::{
     server::WORK_LIMIT,
 };
 
-/// 宿主线程在单次按键回调中同步等待引擎回复的时长上限。
-pub const WAIT: Duration = Duration::from_millis(30);
+/// 字母与选字键的同步等待上限。
+pub const FAST_WAIT: Duration = Duration::from_millis(30);
+/// 控制键与组合键的同步等待上限。
+pub const SLOW_WAIT: Duration = Duration::from_millis(100);
 /// 队首未决按键等待引擎结果的超时上限，超过后放弃等待并进入 `bypass` 模式。
 pub const GIVE_UP: Duration = Duration::from_millis(2500);
 /// 进入 `bypass` 模式后，无按键输入持续达到该空闲间隔即视为词边界，可以恢复正常输入。
@@ -126,8 +128,8 @@ pub enum Verdict {
     PassOnceWritten,
     /// 由输入法消费该按键，不放行给宿主。
     Eat,
-    /// 在 [`WAIT`] 时限内同步等待 Server 回复。
-    Wait,
+    /// 在指定时限内同步等待 Server 回复。
+    Wait(Duration),
 }
 
 /// 已发往 Server、正在等待结果的本地输入记录。
@@ -158,7 +160,7 @@ enum Input<Key> {
         english: bool,
     },
     Click,
-    /// 本身不产生文本输出的控制事件（如按键释放、模式切换）。
+    /// 不预留输出位置的控制事件（如按键释放、模式切换）。
     Event,
 }
 
@@ -424,9 +426,14 @@ impl<Host: Types> Keyboard<Host> {
         let english = self.is_english(&key);
         let is_idle = !self.has_pending() && !self.client.is_behind();
         if is_idle && self.outputs.is_empty() {
+            let limit = if key.is_control() {
+                SLOW_WAIT
+            } else {
+                FAST_WAIT
+            };
             self.queue_key(key, english, now);
             self.waiting = true;
-            return Verdict::Wait;
+            return Verdict::Wait(limit);
         }
         let needs_engine = match key.kind() {
             KeyKind::Letter | KeyKind::Pick => !english,
@@ -446,7 +453,7 @@ impl<Host: Types> Keyboard<Host> {
         self.pass(key, now)
     }
 
-    /// 宿主线程同步等待 [`WAIT`] 超时后调用，返回对该按键的最终处置决定。
+    /// 宿主线程同步等待超时后调用，返回对该按键的最终处置决定。
     pub fn stop_waiting(&mut self, now: Time) -> Verdict {
         if !mem::take(&mut self.waiting) || self.loses_text_if_passed() {
             return Verdict::Eat;
@@ -489,7 +496,7 @@ impl<Host: Types> Keyboard<Host> {
         self.pairs.up(code)
     }
 
-    /// 处理单独修饰键的按下事件。修饰键本身不产生文本，始终放行给宿主。
+    /// 处理单独修饰键的按下事件，始终放行给宿主。
     pub fn modifier_down(
         &mut self,
         code: <Host::Key as Key>::Code,
@@ -511,7 +518,7 @@ impl<Host: Types> Keyboard<Host> {
         }
     }
 
-    /// 发送一条不产生文本输出的事件（如切换中英文模式）。处于 `bypass` 模式时忽略。
+    /// 发送一条无需同步等待的事件（如切换中英文模式）。处于 `bypass` 模式时忽略。
     pub fn event(&mut self, action: Host::Action, now: Time) -> Option<Seq> {
         self.send(Input::Event, action, now)
     }
@@ -734,10 +741,15 @@ impl<Host: Types> Keyboard<Host> {
     ) -> Option<Verdict> {
         let waited = mem::take(&mut self.waiting);
         self.preedit = reply.preedit;
-        if self.preedit.is_none() || reply.commit != Host::Text::default() {
+        // 事件也可能直接上屏，不能占用待处理按键和新 preedit 的预留位置。
+        let commit = reply.commit != Host::Text::default()
+            && (!matches!(input, Input::Event) || self.has_room());
+        if self.preedit.is_none() || commit {
             self.outputs.discard_shown();
         }
-        self.write(reply.commit, now);
+        if commit {
+            self.write(reply.commit, now);
+        }
         let Input::Key { key, .. } = input else {
             return None;
         };

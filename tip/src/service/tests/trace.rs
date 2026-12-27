@@ -11,7 +11,14 @@ use crate::bindings::{TF_ES_ASYNC, TF_ES_READWRITE};
 
 type OnCompartmentRead = Rc<dyn Fn(&GUID) -> Result<()>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    Retain,
+    Publish(Option<[i32; 4]>),
+}
+
 thread_local! {
+    pub static PLACEMENT: Cell<Option<Placement>> = const { Cell::new(None) };
     /// 读取 compartment 前执行，用于模拟宿主重入；返回错误时模拟读取失败。
     pub static ON_COMPARTMENT_READ: RefCell<Option<OnCompartmentRead>> = const { RefCell::new(None) };
     /// 最近一次进入 DoEditSession 的正文写请求所携带的 visit。
