@@ -8,8 +8,13 @@
 mod config;
 mod visual;
 
-use crate::bindings::Windows::Win32::SWP_NOSIZE;
+use crate::bindings::Windows::UI::Xaml::Media::CompositionTarget;
+use crate::bindings::Windows::Win32::{DWMWA_CLOAK, SWP_NOSIZE};
 use crate::theme_api::CandidateView;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use windows_core::Interface;
 use windows_strings::{PCWSTR, w};
 use windows_version::OsVersion;
@@ -65,6 +70,40 @@ impl Drop for IslandWindowGuard {
     }
 }
 
+/// 首帧完成前让 DWM 继续合成窗口，但不显示空白的 Island。
+fn cloak(window: HWND, hidden: bool) -> windows_core::Result<()> {
+    let value = i32::from(hidden);
+    unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_CLOAK as u32,
+            (&value as *const i32).cast(),
+            std::mem::size_of_val(&value) as u32,
+        )
+        .ok()
+    }
+}
+
+struct FirstFrame {
+    ready: Arc<AtomicBool>,
+    _rendered: windows_core::EventRevoker,
+}
+
+impl FirstFrame {
+    fn begin(window: HWND) -> windows_core::Result<Self> {
+        let ready = Arc::new(AtomicBool::new(false));
+        let signal = ready.clone();
+        let rendered = CompositionTarget::Rendered(move |_, _| {
+            signal.store(true, Ordering::Relaxed);
+        })?;
+        cloak(window, true)?;
+        Ok(Self {
+            ready,
+            _rendered: rendered,
+        })
+    }
+}
+
 /// 单个主题实例的 UI 线程状态及其原生/XAML 资源所有者。
 ///
 /// 字段按声明顺序析构：先撤销事件回调并释放视觉对象，再解除 Island
@@ -72,6 +111,7 @@ impl Drop for IslandWindowGuard {
 /// 仍有效。实例不可跨线程迁移使用；窗口消息与 XAML 操作须由创建它的 UI
 /// STA 线程串行处理。
 struct UiState {
+    first_frame: Option<FirstFrame>,
     /// 当前视觉树注册的事件撤销句柄；快照重建或隐藏时清空，避免旧回调留存。
     revokers: Vec<windows_core::EventRevoker>,
     /// Island 的根视觉对象，由 `SourceGuard` 同时持有其 XAML 树引用。
@@ -149,6 +189,76 @@ mod version_tests {
         assert!(supports_eleven(OsVersion::new(10, 0, 0, 22000)));
         assert!(supports_eleven(OsVersion::new(10, 0, 0, 22621)));
     }
+}
+
+// 从仓库根目录运行 cargo rustc -p weasel-theme-eleven --tests -- -C link-arg=/MANIFEST:EMBED
+// -C link-arg=/MANIFESTUAC:NO -C link-arg=/MANIFESTINPUT:renderer/renderer.manifest，再用 --include-ignored 运行测试。
+#[cfg(test)]
+#[test]
+#[ignore = "需要 Windows 11 交互桌面和 Renderer 的 XAML manifest"]
+fn reveal_only_after_first_frame() -> Result<(), String> {
+    use crate::theme_api::{Anchor, CandidateItem};
+    use Windows::Win32::{DispatchMessageW, GetMessageW, KillTimer, MSG, SetTimer, WM_TIMER};
+    use weasel_common::{comrt::WinRtApartment, settings::ConfigSnapshot};
+
+    let _sta = WinRtApartment::initialize_sta().map_err(|e| e.to_string())?;
+    let settings = ConfigSnapshot::new(serde_json::json!({}));
+    let mut ui = create(UiMode::Live, config::ThemeConfig::load(&settings))?;
+    let events = EventSink::new(|_| {});
+    let mut view = CandidateView {
+        visible: true,
+        active: true,
+        anchor: Some(Anchor {
+            valid: true,
+            left: 100,
+            top: 100,
+            right: 101,
+            bottom: 120,
+        }),
+        items: vec![CandidateItem {
+            primary_text: "測試".into(),
+            enabled: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    ui.render(&view, &events)?;
+    assert!(!ui.candidates_visible());
+    ui.hide();
+    ui.check_health()?;
+    assert!(!ui.candidates_visible());
+    for update in [false, true] {
+        ui.render(&view, &events)?;
+        assert!(!ui.candidates_visible());
+        if update {
+            view.content_id += 1;
+            ui.render(&view, &events)?;
+            assert!(!ui.candidates_visible());
+        }
+        unsafe {
+            let timer = SetTimer(None, 0, 2000, None);
+            assert_ne!(timer, 0);
+            let mut msg = MSG::default();
+            while !ui.candidates_visible() {
+                assert!(GetMessageW(&mut msg, None, 0, 0).0 > 0);
+                assert!(
+                    !(msg.message == WM_TIMER as u32
+                        && msg.hwnd.0.is_null()
+                        && msg.wParam.0 == timer)
+                );
+                if msg.message != WM_TIMER as u32 {
+                    DispatchMessageW(&msg);
+                }
+                ui.check_health()?;
+            }
+            let _ = KillTimer(None, timer);
+        }
+        view.content_id += 1;
+        ui.render(&view, &events)?;
+        assert!(ui.candidates_visible());
+        ui.hide();
+    }
+    Ok(())
 }
 
 /// 在当前 UI STA 上逐层创建宿主窗口、XAML 管理器、Island 和主题视觉树。
@@ -268,6 +378,7 @@ unsafe fn create_initialized(
         .map_err(|error| format!("theme preparation failed: {error}"))?;
 
     Ok(Box::new(UiState {
+        first_frame: None,
         revokers: Vec::new(),
         root,
         _presentation: presentation,
@@ -291,7 +402,20 @@ unsafe fn create_initialized(
 
 impl ThemeBackend for UiState {
     fn candidates_visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.window).as_bool() }
+        self.first_frame.is_none() && unsafe { IsWindowVisible(self.window).as_bool() }
+    }
+    fn check_health(&mut self) -> Result<(), String> {
+        // Renderer 在分发每条窗口消息后调用，避免在 XAML 回调内操作窗口。
+        if self
+            .first_frame
+            .as_ref()
+            .is_some_and(|frame| frame.ready.load(Ordering::Relaxed))
+        {
+            cloak(self.window, false)
+                .map_err(|error| format!("could not reveal XAML window: {error}"))?;
+            self.first_frame = None;
+        }
+        Ok(())
     }
     fn take_notices(&mut self) -> Vec<crate::theme_api::ThemeNotice> {
         self.theme.take_notices()
@@ -310,20 +434,21 @@ impl ThemeBackend for UiState {
     }
 
     fn hide(&mut self) {
+        unsafe {
+            let _ = ShowWindow(self.window, SW_HIDE);
+        }
+        if self.first_frame.take().is_some() {
+            let _ = cloak(self.window, false);
+        }
         self.last_snapshot = None;
         self.measured_size = None;
         self.revokers.clear();
-        // XAML composition is asynchronous. Remove candidate visuals while the
-        // Island is hidden so a later ShowWindow cannot expose the last frame
-        // while the replacement tree is still being committed.
+        // 隐藏后再清空视觉树，避免最后一帧只剩边框。
         if let Ok(children) = self.rows.Children() {
             let _ = children.Clear();
         }
         if let Ok(children) = self.quick_actions.Children() {
             let _ = children.Clear();
-        }
-        unsafe {
-            let _ = ShowWindow(self.window, SW_HIDE);
         }
     }
 
@@ -589,6 +714,14 @@ fn render_snapshot(
         } else {
             popup_position(anchor, width, height)
         };
+        if !preview && !IsWindowVisible(state.window).as_bool() {
+            match FirstFrame::begin(state.window) {
+                Ok(frame) => state.first_frame = Some(frame),
+                Err(error) => crate::diagnostics::record(format_args!(
+                    "could not defer XAML window display: {error}"
+                )),
+            }
+        }
         // The preview window is a normal activatable window; the live strip must
         // never steal focus from the host application.
         let show_flags = if preview {
