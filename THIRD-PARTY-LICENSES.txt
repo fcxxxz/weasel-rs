@@ -507,7 +507,7 @@ zune-jpeg 0.5.15 — MIT OR Apache-2.0 OR Zlib
 其他第三方组件
 ==============
 
-librime 1.19.0 — BSD-3-Clause
+librime 1.19.1 — BSD-3-Clause
 librime headers — BSD-3-Clause
 librime-lua e4f42df — BSD-3-Clause
 librime-octagram 57d18b9 — GPL-3.0

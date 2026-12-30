@@ -7,8 +7,8 @@ $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $destination = Join-Path $projectRoot 'artifacts\librime'
-$downloadUrl = 'https://github.com/rime/librime/releases/download/1.19.0/rime-1.19.0-Windows-msvc-x64.7z'
-$expectedSha256 = 'bbe49f598d85f6877637ddc912eb2915cc9e0d3901cf0853d64296ae6606e124'
+$downloadUrl = 'https://github.com/rime/librime/releases/download/1.19.1/rime-1.19.1-Windows-msvc-x64.7z'
+$expectedSha256 = '1fa57de5fe68316f2b8d66d15328ad34189e3eecdf36df591eb2dc6532798c4d'
 $archivePath = Join-Path ([IO.Path]::GetTempPath()) (
     'weasel-rs-librime-{0}.7z' -f [Guid]::NewGuid().ToString('N')
 )

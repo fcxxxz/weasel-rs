@@ -57,7 +57,7 @@ public static class Unelevated
     [DllImport("user32.dll")]
     static extern IntPtr GetShellWindow();
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError=true)]
     static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 
     [DllImport("kernel32.dll", SetLastError=true)]
@@ -108,8 +108,9 @@ public static class Unelevated
 
     static void Error(string where)
     {
-        throw new Win32Exception(
-            Marshal.GetLastWin32Error(), where);
+        int code = Marshal.GetLastWin32Error();
+        string message = new Win32Exception(code).Message;
+        throw new Win32Exception(code, where + " (Win32 " + code + "): " + message);
     }
 
     public static uint Start(string exe, string args, bool wait)
@@ -248,6 +249,6 @@ public static class Unelevated
     $exitCode = [Unelevated]::Start($broker, $arguments, $wait)
     exit ([int]$exitCode)
 } catch {
-    [Console]::Error.WriteLine(('{0}: {1}' -f $stage, $_.Exception.ToString()))
+    [Console]::Error.WriteLine(('{0}: {1}' -f $stage, $_.Exception.GetBaseException().Message))
     exit 1
 }

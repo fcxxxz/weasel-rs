@@ -13,8 +13,8 @@ Function LaunchBrokerUnelevated
   Pop $1
   SetOutPath "$INSTDIR"
   ${If} $0 != 0
-    DetailPrint "Explorer 启动算法服务失败（$0）：$1"
-    MessageBox MB_OK|MB_ICONEXCLAMATION "安装已完成，但无法通过 Explorer 启动算法服务（$0）。$\r$\n$\r$\n$1$\r$\n$\r$\n请从开始菜单打开“小狼毫RS算法服务”。" /SD IDOK
+    !insertmacro InstallLog "WARN: Explorer 启动算法服务失败（退出码 $0）：$1"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "安装已完成，但无法通过 Explorer 启动算法服务（退出码 $0）。$\r$\n$\r$\n$1$\r$\n$\r$\n请从开始菜单打开“小狼毫RS算法服务”。" /SD IDOK
   ${EndIf}
 FunctionEnd
 
@@ -28,8 +28,8 @@ Function ProvisionCurrentUser
   Pop $1
   SetOutPath "$INSTDIR"
   ${If} $0 != 0
-    !insertmacro InstallLog "WARN: 当前桌面用户初始化失败（$0）：$1"
-    MessageBox MB_OK|MB_ICONEXCLAMATION "程序已经安装，但当前桌面用户初始化失败（$0）。$\r$\n$\r$\n$1$\r$\n$\r$\n请从开始菜单启动算法服务并重新部署 Rime。" /SD IDOK
+    !insertmacro InstallLog "WARN: 当前桌面用户初始化失败（退出码 $0）：$1"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "程序已经安装，但当前桌面用户初始化失败（退出码 $0）。$\r$\n$\r$\n$1$\r$\n$\r$\n请从开始菜单启动算法服务并重新部署 Rime。" /SD IDOK
   ${Else}
     !insertmacro InstallLog "INFO: 当前桌面用户初始化完成"
   ${EndIf}
@@ -45,7 +45,7 @@ Function un.RemoveCurrentUserProvisioning
   Pop $1
   SetOutPath "$TEMP"
   ${If} $0 != 0
-    DetailPrint "无法清理当前桌面用户的启动项（$0）：$1"
+    DetailPrint "无法清理当前桌面用户的启动项（退出码 $0）：$1"
   ${EndIf}
 FunctionEnd
 !endif
